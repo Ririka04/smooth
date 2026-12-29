@@ -858,6 +858,7 @@ pub struct Status {
     /// A click on the clock opens the calendar, and not all that the pill has.
     pub calendar: bool,
     pub hidden: Vec<Symbol>,
+    pub net_speed: bool,
     pub battery_percent: Percentage,
     /// A ring for the battery of each Bluetooth device that is connected.
     pub devices: bool,
@@ -1215,6 +1216,7 @@ impl Default for Status {
             two_lines: false,
             calendar: false,
             hidden: vec![],
+            net_speed: true,
             battery_percent: Percentage::Always,
             devices: false,
             keyboard: Shows::Auto,
@@ -1911,5 +1913,11 @@ mod tests {
             assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, 100.0, 100.0]);
         }
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn status_net_speed_defaults_to_true() {
+        assert!(Status::default().net_speed);
+        assert!(Config::parse("").status.net_speed);
+        assert!(!Config::parse("[status]\nnet_speed = false\n").status.net_speed);
     }
 }

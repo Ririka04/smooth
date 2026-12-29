@@ -93,7 +93,7 @@ pub fn topics(w: &What) -> u32 {
     use topic::*;
     match w {
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | WEATHER,
-        What::Island(I::Status) => CLOCK | SECOND | NET | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD,
+        What::Island(I::Status) => CLOCK | SECOND | NET | TRAFFIC | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD,
         What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS,
         What::Island(I::ShowDesktop) => 0,
         What::Island(I::Desktops) => APPS,
@@ -263,7 +263,7 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
         What::StartPart(p) => {
-            use smooth_core::start_bento::{BAR, RADIUS, StartPart};
+            use smooth_core::start_bento::{StartPart, BAR, RADIUS};
             match p {
                 StartPart::Account | StartPart::Field | StartPart::Settings | StartPart::Power => BAR / 2.0,
                 _ => RADIUS,

@@ -794,7 +794,8 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        if let Some(ms) = measure_every(self.shows(Island::meter), widget.is_some_and(Island::meter), self.game, self.looks) {
+        let status_net = self.st.cfg.status.net_speed && self.st.cfg.status.shows(Symbol::Network) && self.shows(|i| i == Island::Status);
+        if let Some(ms) = measure_every(self.shows(Island::meter) || status_net, widget.is_some_and(Island::meter), self.game, self.looks) {
             if !self.waiting(Tick::Stats) {
                 self.after(Tick::Stats, ms);
             }

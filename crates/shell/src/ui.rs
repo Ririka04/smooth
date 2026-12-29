@@ -243,6 +243,8 @@ pub struct Out {
     pub ring: Option<(Rect, f32)>,
     pub sprites: Vec<Sprite>,
     pub wave: Option<(Rect, Color)>,
+    /// Travelling sine wave for the played part of a seek bar: `(full_strip, shown_width, color)`.
+    pub seek_wave: Option<(Rect, f32, Color)>,
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,

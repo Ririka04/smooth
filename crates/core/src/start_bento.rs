@@ -34,16 +34,7 @@ pub enum StartPart {
 }
 
 impl StartPart {
-    pub const ALL: [StartPart; 8] = [
-        StartPart::Hero,
-        StartPart::Now,
-        StartPart::Recent,
-        StartPart::Main,
-        StartPart::Account,
-        StartPart::Field,
-        StartPart::Settings,
-        StartPart::Power,
-    ];
+    pub const ALL: [StartPart; 8] = [StartPart::Hero, StartPart::Now, StartPart::Recent, StartPart::Main, StartPart::Account, StartPart::Field, StartPart::Settings, StartPart::Power];
 
     pub fn index(self) -> usize {
         self as usize

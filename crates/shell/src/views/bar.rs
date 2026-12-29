@@ -330,6 +330,38 @@ pub fn speed(bar: &Bar, v: f64) -> String {
 fn wide_speed(bar: &Bar) -> String {
     speed(bar, if bar.bits { 11.1e6 } else { 93.1e6 })
 }
+/// Compact network speed for inline status display (e.g., "0K", "850K", "12.4M", "2.0G").
+pub fn short_speed(bar: &Bar, v: f64) -> String {
+    let v = v.max(0.0);
+    if bar.bits {
+        let kbps = v * 8.0 / 1000.0;
+        let (n, unit) = match kbps {
+            k if k < 1000.0 => return format!("{k:.0}K"),
+            k if k < 1_000_000.0 => (k / 1000.0, 'M'),
+            k => (k / 1_000_000.0, 'G'),
+        };
+        if n < 100.0 {
+            format!("{n:.1}{unit}")
+        } else {
+            format!("{n:.0}{unit}")
+        }
+    } else {
+        let kb = v / 1024.0;
+        let (n, unit) = match kb {
+            k if k < 1024.0 => return format!("{k:.0}K"),
+            k if k < 1_048_576.0 => (k / 1024.0, 'M'),
+            k => (k / 1_048_576.0, 'G'),
+        };
+        if n < 100.0 {
+            format!("{n:.1}{unit}")
+        } else {
+            format!("{n:.0}{unit}")
+        }
+    }
+}
+fn wide_short_speed(_bar: &Bar) -> String {
+    "99.9M".to_string()
+}
 
 /// Stands for the graphics card, for which the font has no sign.
 const CARD: char = '\0';
@@ -475,6 +507,7 @@ pub fn status(st: &State) -> Vec<String> {
         Symbol::Camera => Some(pair(tr("Camera in use"), st.app_name(st.in_use.camera.first()?))),
         Symbol::Network if st.net.flight => Some([tr("Airplane mode"), &st.net.name].join(" ").trim_end().to_string()),
         Symbol::Network if st.net.name.is_empty() => Some(tr("Not connected").to_string()),
+        Symbol::Network if st.net.online && st.cfg.status.net_speed => Some(format!("{} · ↓ {} ↑ {}", st.net.name, speed(&st.cfg.bar, st.stats.down), speed(&st.cfg.bar, st.stats.up))),
         Symbol::Network => Some(st.net.name.clone()),
         Symbol::Sound if st.sound.muted => Some(tr("Muted").to_string()),
         Symbol::Sound => Some(format!("{} {}", tr("Volume"), percent(st.sound.volume))),
@@ -687,7 +720,29 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                             (Symbol::Camera, _) => f.icon(g::CAMERA, 13.0, c.good),
                             // Wi-Fi can stay on in airplane mode, and then nothing else would tell.
                             (Symbol::Network, _) if st.net.flight => f.icon(g::AIRPLANE, 15.0, c.text),
-                            (Symbol::Network, _) => f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim }),
+                            (Symbol::Network, _) => {
+                                f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
+                                if st.net.online && st.cfg.status.net_speed {
+                                    let (down, up) = (short_speed(&st.cfg.bar, st.stats.down), short_speed(&st.cfg.bar, st.stats.up));
+                                    if f.down {
+                                        for (way, text, weight, col) in [('↓', &down, 600, c.text), ('↑', &up, 400, c.dim)] {
+                                            let line = format!("{way} {text}");
+                                            f.text(&line, 10.5, weight, col);
+                                        }
+                                    } else {
+                                        f.step(4.0);
+                                        let w = f.wide(&down, 10.5, 600).max(f.wide(&up, 10.5, 400)).max(f.wide(&wide_short_speed(&st.cfg.bar), 10.5, 600)).ceil() + 1.0;
+                                        f.add(10.0 + w, |ui, r| {
+                                            let top = rect(r.x, r.cy() - 12.5, r.w, 13.0);
+                                            ui.text("↓", top, 10.5, 600, c.accent);
+                                            ui.text(&down, rect(top.x + 10.0, top.y, w, top.h), 10.5, 600, c.text);
+                                            let bot = rect(r.x, r.cy() + 0.5, r.w, 13.0);
+                                            ui.text("↑", bot, 10.5, 600, c.dim);
+                                            ui.text(&up, rect(bot.x + 10.0, bot.y, w, bot.h), 10.5, 400, c.dim);
+                                        });
+                                    }
+                                }
+                            }
                             (Symbol::Sound, _) => f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }),
                             (Symbol::Battery, Some(b)) => {
                                 f.icon(battery_glyph(b), 17.0, battery_color(b, &c, c.text));
@@ -1928,5 +1983,21 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+    #[test]
+    fn short_speed_formats_bits_and_bytes() {
+        use smooth_core::config::Bar;
+        let bits = Bar { bits: true, ..Default::default() };
+        assert_eq!(super::short_speed(&bits, 0.0), "0K");
+        assert_eq!(super::short_speed(&bits, 1_250.0), "10K");
+        assert_eq!(super::short_speed(&bits, 1_550_000.0), "12.4M");
+        assert_eq!(super::short_speed(&bits, 25_000_000.0), "200M");
+        assert_eq!(super::short_speed(&bits, 250_000_000.0), "2.0G");
+
+        let bytes = Bar { bits: false, ..Default::default() };
+        assert_eq!(super::short_speed(&bytes, 0.0), "0K");
+        assert_eq!(super::short_speed(&bytes, 1024.0 * 850.0), "850K");
+        assert_eq!(super::short_speed(&bytes, 1024.0 * 1024.0 * 12.4), "12.4M");
+        assert_eq!(super::short_speed(&bytes, 1024.0 * 1024.0 * 1024.0 * 2.0), "2.0G");
     }
 }

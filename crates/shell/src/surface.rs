@@ -4,7 +4,7 @@ use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
-use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
+use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, SeekWave, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
@@ -472,6 +472,7 @@ pub struct Page {
     focus: Option<Frame>,
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
+    seek_wave: Option<(Rect, Color, SeekWave)>,
     marquee: Option<(Rect, String, Marquee)>,
     verse: Option<(Rect, String, Verse)>,
     sprites: HashMap<String, Live>,
@@ -508,6 +509,7 @@ impl Page {
             focus: None,
             caret: None,
             wave: None,
+            seek_wave: None,
             marquee: None,
             verse: None,
             sprites: HashMap::new(),
@@ -675,6 +677,29 @@ impl Page {
             }
             None => {
                 if let Some(w) = self.wave.take() {
+                    self.part_out(cx, w.2.visual.cast()?, soft)?;
+                }
+            }
+        }
+        match self.out.seek_wave {
+            Some((r, shown, c)) => {
+                let (r, shown) = (px(r, k), (shown * k).max(0.0));
+                match &mut self.seek_wave {
+                    Some((at, col, w)) if *at == r && *col == c => {
+                        w.set_width(shown)?;
+                    }
+                    _ => {
+                        if let Some(w) = self.seek_wave.take() {
+                            self.part_out(cx, w.2.visual.cast()?, soft)?;
+                        }
+                        let w = SeekWave::new(cx.gfx, r, shown, k, c)?;
+                        kids.InsertAtTop(&w.visual)?;
+                        self.seek_wave = Some((r, c, w));
+                    }
+                }
+            }
+            None => {
+                if let Some(w) = self.seek_wave.take() {
                     self.part_out(cx, w.2.visual.cast()?, soft)?;
                 }
             }
@@ -1214,11 +1239,7 @@ impl Surface {
         let index = body.out.spots.iter().position(|s| matches!(s.act, Act::StartTile(Tile::Folder(f)) if f == id))?;
         let at = Place::Body(index);
         let spot = self.page.place(at)?;
-        let icon = if matches!(self.what, What::StartPart(_)) {
-            views::start_bento::tile_icon(spot)
-        } else {
-            views::start::tile_icon(spot)
-        };
+        let icon = if matches!(self.what, What::StartPart(_)) { views::start_bento::tile_icon(spot) } else { views::start::tile_icon(spot) };
         self.page.in_view(at, icon).then(|| Shape { rect: px(icon.offset(self.rect.x, self.rect.y), scale), radius: views::start::FOLDER_RADIUS * scale })
     }
     pub fn unfold(&self, cx: &Cx, icon: Option<Shape>) -> Result<()> {

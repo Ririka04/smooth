@@ -2,4 +2,4 @@
 pub mod color;
 pub mod geom;
 
-pub use geom::{rect, Rect};
+pub use geom::{rect, wave_points, Rect};

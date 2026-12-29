@@ -18,6 +18,7 @@ const SHORT: f32 = 120.0;
 /// A row in the list of the day, and how many of them show at once.
 const EVENT: f32 = 40.0;
 const EVENTS: usize = 4;
+const MEDIA_H: f32 = 152.0;
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
@@ -56,7 +57,7 @@ impl Parts {
     fn height(&self, st: &State, weeks: usize) -> f32 {
         let mut y = PAD + 50.0 + 12.0;
         if self.media {
-            y += 116.0 + 10.0;
+            y += MEDIA_H + 10.0;
         }
         if self.timer {
             y += 52.0 + 10.0;
@@ -109,11 +110,11 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
 }
 
 pub fn player_size(st: &State) -> (f32, f32) {
-    (W, PAD * 2.0 + 116.0 + if tab(st) == Some(Tab::Lyrics) { 10.0 + LIST } else { 0.0 })
+    (W, PAD * 2.0 + MEDIA_H + if tab(st) == Some(Tab::Lyrics) { 10.0 + LIST } else { 0.0 })
 }
 pub fn draw_player(ui: &mut Ui) {
     let mut a = ui.p.area().inset(PAD, PAD);
-    media(ui, a.cut_top(116.0));
+    media(ui, a.cut_top(MEDIA_H));
     a.cut_top(10.0);
     if tab(ui.st) == Some(Tab::Lyrics) {
         match rows(ui.st, Tab::Lyrics) {
@@ -156,7 +157,7 @@ pub fn draw(ui: &mut Ui) {
     ui.text(&date, rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
 
     if parts.media {
-        media(ui, a.cut_top(116.0));
+        media(ui, a.cut_top(MEDIA_H));
         a.cut_top(10.0);
     }
     if parts.timer {
@@ -252,99 +253,165 @@ pub fn player_name(st: &State, source: &str) -> String {
     }
 }
 
+fn ink_on(c: smooth_core::color::Color) -> smooth_core::color::Color {
+    if c.luminance() >= 0.35 {
+        smooth_core::color::rgb(0x111114)
+    } else {
+        smooth_core::color::Color::WHITE
+    }
+}
+
 fn media(ui: &mut Ui, r: Rect) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
     let tint = music_color(st);
+    let animate = t.playing && st.cfg.look.animations != smooth_core::config::Animations::Off && !st.saving();
     let open = player_target(st, &t.app).map(|act| match act {
         Act::App(id) => Act::Playing(id),
         other => other,
     });
     ui.wash(r, 18.0, tint, 0.07);
     let mut a = r.inset(12.0, 12.0);
-    let cover = a.cut_left(92.0);
+    let mut top_row = a.cut_top(88.0);
+    let cover = top_row.cut_left(88.0);
+    if t.playing {
+        ui.p.glow(cover.cx(), cover.cy(), cover.w * 0.65, tint.alpha(0.28));
+    }
     match &st.cover {
-        Some(k) => ui.p.image(&k.1, cover, 13.0, 1.0),
+        Some(k) => ui.p.image(&k.1, cover, 15.0, 1.0),
         None => {
-            ui.plate(cover, 13.0, c.track);
-            ui.picture(&IconRef::App(t.app.clone()), cover.center(44.0, 44.0));
+            ui.plate(cover, 15.0, c.track);
+            ui.picture(&IconRef::App(t.app.clone()), cover.center(40.0, 40.0));
+        }
+    }
+    if !t.playing {
+        ui.p.fill(cover, 15.0, smooth_core::color::Color::BLACK.alpha(0.35));
+    }
+    let ring = rect(cover.right() - 21.0, cover.bottom() - 21.0, 26.0, 26.0);
+    ui.p.fill(ring, 9.0, c.solid);
+    let badge = ring.inset(2.5, 2.5);
+    ui.p.fill(badge, 7.0, tint);
+    let ink = ink_on(tint);
+    if animate {
+        ui.out.wave = Some((badge.inset(2.5, 3.5), ink));
+    } else {
+        let (bar_w, gap, tall) = (2.4, 2.2, badge.h * 0.56);
+        let x0 = badge.x + (badge.w - 3.0 * bar_w - 2.0 * gap) / 2.0;
+        let bottom = badge.y + (badge.h + tall) / 2.0;
+        for (i, h) in [0.45, 0.72, 0.52].into_iter().enumerate() {
+            let x = x0 + i as f32 * (bar_w + gap);
+            ui.p.fill(rect(x, bottom - tall * h, bar_w, tall * h), bar_w / 2.0, ink);
         }
     }
     if let Some(act) = &open {
-        let s = ui.spot(cover, tr("Open"), 13.0, act.clone());
+        let s = ui.spot(cover, tr("Open"), 15.0, act.clone());
         s.detail = t.title.clone();
     }
-    a.cut_left(14.0);
-    let mut top = a.cut_top(40.0);
-    if t.sources > 1 {
-        use smooth_platform::media::Cmd;
-        // With a dot for each, one goes straight to the right one. A long row of them says nothing.
-        let dots = if t.sources <= 5 { t.sources } else { 0 };
-        let b = top.cut_right((dots as f32 * 13.0).max(30.0));
-        ui.icon_button(rect(b.cx() - 14.0, b.y - 3.0, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(Cmd::Source(t.source.map_or(0, |i| (i + 1) % t.sources))));
-        for i in 0..dots {
-            let r = rect(b.cx() + (i as f32 - dots as f32 / 2.0) * 13.0, b.y + 25.0, 13.0, 15.0);
-            let on = t.source == Some(i);
-            ui.p.circle(r.cx(), r.cy(), if on { 3.0 } else { 2.5 }, if on { c.text } else { c.faint });
-            let who = st.players.get(i).filter(|_| st.players.len() == t.sources).map(|p| player_name(st, &p.app));
-            let s = ui.spot(r, who.as_deref().unwrap_or(tr("Another player")), 6.5, Act::Media(Cmd::Source(i)));
-            s.role = Role::Toggle(on);
-            s.tip = who;
-        }
-        top.cut_right(6.0);
+
+    let mut ctl = top_row.cut_right(156.0);
+    let keys = ctl.cut_top(48.0);
+    use smooth_platform::media::Cmd;
+    let (cy, play_r) = (keys.cy(), 22.0);
+    let [px, kx, nx] = [keys.x + 28.0, keys.cx(), keys.right() - 24.0];
+    let [pr, kr, nr] = [rect(px - 18.0, cy - 18.0, 36.0, 36.0), rect(kx - play_r, cy - play_r, play_r * 2.0, play_r * 2.0), rect(nx - 18.0, cy - 18.0, 36.0, 36.0)].map(|b| ui.fixed(b, keys));
+    if t.can_prev {
+        ui.icon_button(pr, g::PREV, tr("Previous"), Act::Media(Cmd::Prev));
     }
-    if has_lyrics(st) {
+    ui.p.circle(kr.cx(), kr.cy(), play_r, tint);
+    ui.p.icon(if t.playing { g::PAUSE } else { g::PLAY }, kr, 16.0, ink);
+    ui.spot(kr, if t.playing { tr("Pause") } else { tr("Play") }, play_r, Act::Media(Cmd::Toggle));
+    if t.can_next {
+        ui.icon_button(nr, g::NEXT, tr("Next"), Act::Media(Cmd::Next));
+    }
+    ctl.cut_top(8.0);
+    loudness(ui, ctl, &t.app, tint);
+
+    top_row.cut_left(14.0);
+    top_row.cut_right(10.0);
+    let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
+    ui.text(&t.title, rect(top_row.x, top_row.y + 4.0, top_row.w, 22.0), 14.5, 700, c.text);
+    ui.text(artist, rect(top_row.x, top_row.y + 28.0, top_row.w, 18.0), 12.5, 600, tint);
+    if let Some(act) = &open {
+        let tw = ui.p.measure(&t.title, 14.5, 700).max(ui.p.measure(artist, 12.5, 600));
+        let hit = rect(top_row.x - 4.0, top_row.y + 2.0, (tw + 8.0).min(top_row.w + 4.0), 46.0);
+        let s = ui.spot(hit, tr("Open"), 8.0, act.clone());
+        s.detail = t.title.clone();
+    }
+
+    let chip_y = top_row.y + 56.0;
+    let mut chip_x = top_row.x;
+    let app = player_name(st, &t.app);
+    if !app.is_empty() {
+        let w = (ui.p.measure(&app, 11.0, 600).ceil() + 14.0).min(top_row.w);
+        let pill = rect(chip_x, chip_y, w, 20.0);
+        ui.p.fill(pill, 10.0, c.track);
+        ui.center(&app, pill, 11.0, 600, c.dim);
+        if let Some(act) = &open {
+            let s = ui.spot(pill, tr("Open"), 10.0, act.clone());
+            s.detail = t.title.clone();
+        }
+        chip_x += w + 6.0;
+    }
+    if t.sources > 1 {
+        let dots = t.sources.min(5);
+        let pw = dots as f32 * 10.0 + 10.0;
+        if chip_x + pw <= top_row.right() {
+            let pill = rect(chip_x, chip_y, pw, 20.0);
+            ui.p.fill(pill, 10.0, c.track);
+            for i in 0..dots {
+                let dr = rect(pill.x + 5.0 + i as f32 * 10.0, chip_y, 10.0, 20.0);
+                let on = t.source == Some(i);
+                ui.p.circle(dr.cx(), dr.cy(), if on { 3.0 } else { 2.2 }, if on { tint } else { c.dim });
+                let who = st.players.get(i).filter(|_| st.players.len() == t.sources).map(|p| player_name(st, &p.app));
+                let s = ui.spot(dr, who.as_deref().unwrap_or(tr("Another player")), 5.0, Act::Media(Cmd::Source(i)));
+                s.role = Role::Toggle(on);
+                s.tip = who;
+            }
+            chip_x += pw + 6.0;
+        }
+    }
+    if has_lyrics(st) && chip_x + 26.0 <= top_row.right() {
         let on = tab(st) == Some(Tab::Lyrics);
-        let b = top.cut_right(34.0);
-        let b = rect(b.x, b.y - 3.0, 28.0, 28.0);
+        let b = rect(chip_x, chip_y - 2.0, 24.0, 24.0);
         if on {
-            ui.p.fill(b, 14.0, tint.alpha(0.3));
+            ui.p.fill(b, 12.0, tint.alpha(0.3));
         }
         let back = tabs(st).first().copied().unwrap_or_default();
         ui.icon_button(b, g::TEXT, tr("Lyrics"), Act::Tab(if on { back } else { Tab::Lyrics })).role = Role::Toggle(on);
     }
-    let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
-    ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
-    ui.text(artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
-    if let Some(act) = open {
-        let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(artist, 12.5, 400));
-        let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
-        let s = ui.spot(hit, tr("Open"), 8.0, act);
-        s.detail = t.title.clone();
-    }
-    let mut keys = a.cut_bottom(32.0);
+
+    a.cut_top(10.0);
     let now = t.now();
-    if t.duration > 0.0 {
-        // A song runs from left to right in every language.
-        let mut ends = [now, t.duration].map(|s| countdown(s as i64));
-        let w = ui.p.measure(&ends[1], 11.5, 400) + 10.0;
-        if st.rtl {
-            ends.reverse();
-        }
-        let mut row = rect(a.x, a.y + 3.0, a.w, 14.0);
-        ui.text(&ends[0], row.cut_left(w), 11.5, 400, c.dim);
-        ui.right(&ends[1], row.cut_right(w), 11.5, 400, c.dim);
-        let line = row;
-        let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
-        let v = (now / t.duration) as f32;
-        ui.p.fill(bar, 2.0, c.track);
-        ui.p.fill(ui.fixed(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), bar), 2.0, tint);
-        if t.can_seek {
-            ui.p.circle(ui.fixed(rect(bar.x + bar.w * v, bar.y, 0.0, 4.0), bar).x, bar.cy(), 5.0, tint.mix(c.text, 0.3));
-            let s = ui.spot(line, tr("Position"), 0.0, Act::Slide(Slide::Seek));
-            s.role = Role::Slider;
-            s.glow = None;
-            s.value = v;
-        }
+    let (x0, x1, y) = (a.x + 2.0, a.right() - 2.0, a.y + 10.0);
+    let v = if t.duration > 0.0 { (now / t.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let thumb = x0 + (x1 - x0) * v;
+    let played_w = (thumb - 6.0 - x0).max(0.0);
+    if animate {
+        ui.out.seek_wave = Some((rect(x0, y - 7.0, (x1 - x0).max(1.0), 14.0), played_w, tint));
+    } else if played_w > 0.0 {
+        let played = if t.playing { tint } else { tint.alpha(0.62) };
+        ui.p.polyline(&[(x0, y), (x0 + played_w, y)], 3.0, played);
     }
-    use smooth_platform::media::Cmd;
-    transport_keys(ui, keys.cut_left(128.0), t.playing, t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next));
-    keys.cut_left(18.0);
-    loudness(ui, keys, &t.app);
+    if thumb + 6.0 < x1 {
+        ui.p.polyline(&[(thumb + 6.0, y), (x1, y)], 3.0, c.track);
+    }
+    ui.p.fill(rect(thumb - 2.0, y - 8.0, 4.0, 16.0), 2.0, c.text);
+    if t.duration > 0.0 && t.can_seek {
+        let s = ui.spot(rect(x0, y - 10.0, x1 - x0, 20.0), tr("Position"), 0.0, Act::Slide(Slide::Seek));
+        s.role = Role::Slider;
+        s.glow = None;
+        s.value = v;
+    }
+    let times = rect(a.x, y + 10.0, a.w, 16.0);
+    ui.text(&countdown(now as i64), times, 11.5, 600, c.dim);
+    if t.duration > 0.0 {
+        let rem = format!("-{}", countdown((t.duration - now).max(0.0) as i64));
+        ui.right(&rem, times, 11.5, 600, c.dim);
+    }
 }
 
 /// The volume of the program that plays, not of the computer.
-fn loudness(ui: &mut Ui, mut r: Rect, source: &str) {
+fn loudness(ui: &mut Ui, mut r: Rect, source: &str, tint: smooth_core::color::Color) {
     let (st, c) = (ui.st, ui.c);
     let app = st.apps.iter().find(|a| a.id.eq_ignore_ascii_case(source));
     let windows = st.wins.iter().flat_map(|w| [w.aumid.as_str(), st.owner.get(&w.hwnd).map_or("", String::as_str)].map(|id| (id, w.exe.as_str())));
@@ -363,7 +430,7 @@ fn loudness(ui: &mut Ui, mut r: Rect, source: &str) {
     let line = rect(r.x + 4.0, r.y, r.w - 10.0, r.h);
     let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
     ui.p.fill(bar, 2.0, c.track);
-    ui.p.fill(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), 2.0, c.dim);
+    ui.p.fill(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), 2.0, if s.muted { c.dim } else { tint });
     ui.p.circle(bar.x + bar.w * v, bar.cy(), 5.0, c.text);
     let spot = ui.spot(line, &pair(tr("Volume"), &name), 0.0, Act::Slide(Slide::App(s.exe.clone())));
     (spot.role, spot.glow, spot.value) = (Role::Slider, None, v);

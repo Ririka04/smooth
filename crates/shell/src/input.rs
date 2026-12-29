@@ -1172,11 +1172,8 @@ impl App {
             }
             return;
         }
-        let scroll_slot = if matches!(slot, Slot::Start(_)) && self.screens[n].surface(slot).is_some_and(|s| s.page.out.body.is_none()) {
-            Slot::Start(smooth_core::start_bento::StartPart::Main)
-        } else {
-            slot
-        };
+        let scroll_slot =
+            if matches!(slot, Slot::Start(_)) && self.screens[n].surface(slot).is_some_and(|s| s.page.out.body.is_none()) { Slot::Start(smooth_core::start_bento::StartPart::Main) } else { slot };
         let _ = self.screens[n].with(&self.st, self.motion, scroll_slot, |cx, s| {
             let (what, at) = (s.what.clone(), s.local(x, y));
             s.page.scroll(cx, &what, at, turn)
@@ -1237,11 +1234,7 @@ impl App {
         let list = if bento { crate::views::start_bento::letters(&self.st) } else { crate::views::start::letters(&self.st) };
         let Some(y) = list.into_iter().find(|x| x.0 == l).map(|x| x.1) else { return };
         let Some(n) = self.screens.iter().position(|s| s.m.id == monitor) else { return };
-        let is_start = |s: &Slot| {
-            self.screens[n]
-                .surface(*s)
-                .is_some_and(|s| matches!(s.what, What::Start | What::StartPart(smooth_core::start_bento::StartPart::Main)))
-        };
+        let is_start = |s: &Slot| self.screens[n].surface(*s).is_some_and(|s| matches!(s.what, What::Start | What::StartPart(smooth_core::start_bento::StartPart::Main)));
         let Some(slot) = [Slot::Start(smooth_core::start_bento::StartPart::Main), Slot::Sheet, Slot::Pop, Slot::Bar(Island::Pill)].into_iter().find(is_start) else { return };
         let what = self.screens[n].surface(slot).map(|s| s.what.clone()).unwrap_or(What::Start);
         let first = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.jump(cx, &what, y));
@@ -1470,10 +1463,11 @@ impl App {
                 return self.show_folder(None);
             }
             VK_ESCAPE if self.st.peek && self.panel() == Some(&What::Clips) => return self.peek(),
-            VK_ESCAPE if self.panel() == Some(&What::Start)
-                && self.st.cfg.search.start_style == smooth_core::config::StartStyle::Bento
-                && self.st.start_view == smooth_core::start_bento::StartView::Apps
-                && self.st.draft(Field::Search).trim().is_empty() =>
+            VK_ESCAPE
+                if self.panel() == Some(&What::Start)
+                    && self.st.cfg.search.start_style == smooth_core::config::StartStyle::Bento
+                    && self.st.start_view == smooth_core::start_bento::StartView::Apps
+                    && self.st.draft(Field::Search).trim().is_empty() =>
             {
                 self.st.start_view = smooth_core::start_bento::StartView::Home;
                 self.show_focus(None);
@@ -1614,9 +1608,7 @@ impl App {
     pub fn front(&self) -> Option<(usize, Slot)> {
         let p = self.shown.menu.as_ref().or(self.shown.panel.as_ref())?;
         let n = self.screens.iter().position(|s| s.m.id == p.monitor)?;
-        let slot = [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Start(smooth_core::start_bento::StartPart::Main)]
-            .into_iter()
-            .find(|s| self.screens[n].surface(*s).is_some());
+        let slot = [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Start(smooth_core::start_bento::StartPart::Main)].into_iter().find(|s| self.screens[n].surface(*s).is_some());
         Some((n, slot.or_else(|| crate::overlay::grows_from(&self.st, &p.what).map(Slot::Bar))?))
     }
     /// Move the focus along the reading order.

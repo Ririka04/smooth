@@ -8,10 +8,7 @@ use smooth_core::config::{Edge, StartAt};
 use smooth_core::date::minutes;
 use smooth_core::i18n::{capital, language_code, tr, weekday_short};
 use smooth_core::start::Tile;
-use smooth_core::start_bento::{
-    self, grid_content, new_row, tile, COLS, HEAD_H, MAIN_END, PAD, RADIUS, TILE_H,
-    RecentKind, StartPart, StartView,
-};
+use smooth_core::start_bento::{self, grid_content, new_row, tile, RecentKind, StartPart, StartView, COLS, HEAD_H, MAIN_END, PAD, RADIUS, TILE_H};
 use smooth_core::{rect, Rect};
 
 const PLATE: f32 = 58.0;
@@ -29,12 +26,7 @@ const APP_ROW: f32 = 48.0;
 const LETTER_ROW: f32 = 34.0;
 const APPS_COLS: usize = 3;
 
-const FOLDERS: [(&str, &str); 4] = [
-    ("Documents", "shell:Personal"),
-    ("Downloads", "shell:Downloads"),
-    ("Pictures", "shell:My Pictures"),
-    ("Music", "shell:My Music"),
-];
+const FOLDERS: [(&str, &str); 4] = [("Documents", "shell:Personal"), ("Downloads", "shell:Downloads"), ("Pictures", "shell:My Pictures"), ("Music", "shell:My Music")];
 
 pub fn label_of(s: &'static str) -> &'static str {
     if language_code() == "vi" {
@@ -244,13 +236,7 @@ fn draw_hero(ui: &mut Ui) {
     let rad = RADIUS * st.cfg.look.corners / 100.0;
     if let Some(b) = st.hero_wall.get(&ui.ctx.monitor) {
         ui.p.image(b, a, rad, 1.0);
-        ui.p.fill_gradient_dir(
-            a,
-            rad,
-            &[(0.0, Color::BLACK.alpha(0.72)), (1.0, Color::BLACK.alpha(0.06))],
-            (a.x, a.bottom()),
-            (a.x + a.w * 0.72, a.y),
-        );
+        ui.p.fill_gradient_dir(a, rad, &[(0.0, Color::BLACK.alpha(0.72)), (1.0, Color::BLACK.alpha(0.06))], (a.x, a.bottom()), (a.x + a.w * 0.72, a.y));
     } else {
         ui.p.fill(a, rad, c.solid);
         ui.p.fill_gradient(a, rad, &[(0.0, c.accent.alpha(0.55)), (1.0, c.accent.alpha(0.12))], false);
@@ -290,13 +276,7 @@ fn draw_now(ui: &mut Ui) {
         ui.p.fill_gradient(a, rad, &[(0.0, own.alpha(0.62)), (1.0, own.alpha(0.14))], false);
         ui.p.icon('\u{E8D6}', rect(a.x, a.y, a.w, a.h * 0.6), 34.0, Color::WHITE.alpha(0.56));
     }
-    ui.p.fill_gradient_dir(
-        a,
-        rad,
-        &[(0.0, Color::BLACK.alpha(0.85)), (1.0, Color::BLACK.alpha(0.05))],
-        (a.x, a.bottom()),
-        (a.x, a.y + a.h * 0.12),
-    );
+    ui.p.fill_gradient_dir(a, rad, &[(0.0, Color::BLACK.alpha(0.85)), (1.0, Color::BLACK.alpha(0.05))], (a.x, a.bottom()), (a.x, a.y + a.h * 0.12));
     ui.p.stroke(a, rad, 1.0, Color::WHITE.alpha(0.18));
 
     ui.spot(a, &t.title, rad, Act::Open(What::Player)).glow = None;

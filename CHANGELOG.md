@@ -3,6 +3,19 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.3
+
+### Fixed
+
+- Moved the music player's wavy seek bar and album art equalizer to the Windows compositor (`SeekWave` / `Wave`), eliminating 30 FPS CPU panel repaints and restoring instant track-switch responsiveness.
+
+## 0.7.2
+
+### Changed
+
+- Inline download and upload network speeds now show right beside the Wi-Fi icon in the Status island (configurable in Settings).
+- The music player layout now places transport controls and the per-app volume slider on the top-right, adds an equalizer badge on the album art, and uses a wavy animated seek bar.
+
 ## 0.7.1
 
 ### Fixed

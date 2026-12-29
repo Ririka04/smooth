@@ -246,6 +246,43 @@ impl Marquee {
     }
 }
 
+/// A travelling sine wave for the played part of a seek bar. Painted once onto a layer and shifted
+/// continuously by the compositor at native refresh rate (zero CPU repaints).
+pub struct SeekWave {
+    pub visual: SpriteVisual,
+    _wave: Layer,
+    height: f32,
+}
+impl SeekWave {
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, shown_w: f32, scale: f32, col: Color) -> Result<SeekWave> {
+        const WAVE_LEN: f32 = 17.0;
+        const WAVE_AMP: f32 = 3.2;
+        const PERIOD_MS: u64 = 1400;
+        let c = &gfx.compositor;
+        let (full_w, h) = (r.w / scale, r.h / scale);
+        let wave = gfx.layer()?;
+        wave.paint(full_w + WAVE_LEN, h, scale, |p| {
+            let pts = smooth_shapes::wave_points(0.0, full_w + WAVE_LEN, h / 2.0, WAVE_AMP, WAVE_LEN, 0.0, 0.0);
+            p.polyline(&pts, 3.0, col);
+        })?;
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetOffset(v3(r.x, r.y))?;
+        visual.SetSize(v2(shown_w.max(0.0), r.h))?;
+        visual.SetBrush(wave.brush())?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        let linear = c.CreateLinearEasingFunction()?;
+        a.InsertKeyFrame(0.0, -(WAVE_LEN * scale))?;
+        a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &linear)?;
+        a.SetDuration(span(Duration::from_millis(PERIOD_MS)))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        wave.brush().StartAnimation(h!("Offset.X"), &a)?;
+        Ok(SeekWave { visual, _wave: wave, height: r.h })
+    }
+    pub fn set_width(&self, shown_w: f32) -> Result<()> {
+        self.visual.SetSize(v2(shown_w.max(0.0), self.height))
+    }
+}
+
 /// One line of text that gives way to the next: the old one rises and fades while the new one comes up into its place.
 pub struct Verse {
     pub visual: ContainerVisual,

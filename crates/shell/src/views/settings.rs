@@ -397,6 +397,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "status.two_lines",
             "status.calendar",
             "status.hidden",
+            "status.net_speed",
             "status.battery_percent",
             "status.devices",
             "status.keyboard",
@@ -845,6 +846,9 @@ fn islands(l: &mut List) {
         symbol(l, tr("Weather"), Symbol::Weather);
     }
     symbol(l, tr("Network"), Symbol::Network);
+    if cfg.status.shows(Symbol::Network) {
+        l.toggle(tr("Speeds"), "", cfg.status.net_speed, |c| c.status.net_speed ^= true);
+    }
     symbol(l, tr("Sound"), Symbol::Sound);
     if st.battery.is_some() {
         symbol(l, tr("Battery"), Symbol::Battery);

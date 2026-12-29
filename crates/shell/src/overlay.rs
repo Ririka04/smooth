@@ -441,7 +441,13 @@ impl Overlay {
         self.feel(st)?;
         let mut done = Ok(());
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain(self.start.iter_mut().map(|b| &mut b.1)).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain(self.start.iter_mut().map(|b| &mut b.1))
+            .chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             // As in `refresh`, one that fails does not keep the others from it.
             done = done.and(s.redo(&cx, &self.style));
         }
@@ -732,8 +738,9 @@ impl Overlay {
 
         let bento = panel.as_ref().filter(|p| p.what == What::Start && st.cfg.search.start_style == StartStyle::Bento);
         // What floats: at most one popover, one sheet, one menu, one tooltip.
-        let floating =
-            |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet && (sheet || bento.is_none())).map(|p| Panel { from: layout::anchored(&p.what, p.from, &places), ..p });
+        let floating = |p: &Option<Panel>, sheet: bool| {
+            p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet && (sheet || bento.is_none())).map(|p| Panel { from: layout::anchored(&p.what, p.from, &places), ..p })
+        };
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
         let at_bar = st.cfg.switcher.place == SwitcherAt::Bar && panel.as_ref().is_some_and(|p| p.what == What::Switcher);
         let rect_of = |p: &Panel| place_of(st, &sh, cx.ctx, p, apps);
@@ -752,11 +759,7 @@ impl Overlay {
             // On close, the state no longer carries the id but the retiring sheet still does.
             let change = sheet.as_ref().map(|p| &p.what).xor(self.sheet.as_ref().map(|s| &s.what));
             if let Some(What::StartFolder(id)) = change {
-                let parent = if bento.is_some() {
-                    self.surface(Slot::Start(StartPart::Main))
-                } else {
-                    self.surface(grown.map_or(Slot::Pop, |(i, _)| Slot::Bar(i)))
-                };
+                let parent = if bento.is_some() { self.surface(Slot::Start(StartPart::Main)) } else { self.surface(grown.map_or(Slot::Pop, |(i, _)| Slot::Bar(i))) };
                 folder_icon = parent.and_then(|s| s.folder_icon(*id, self.scale));
             }
         }
@@ -1275,9 +1278,12 @@ impl Overlay {
         for (_, s) in &self.bar {
             s.page.levels(v, time);
         }
+        if let Some(s) = &self.pop {
+            s.page.levels(v, time);
+        }
     }
     pub fn has_wave(&self) -> bool {
-        self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
+        self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave()) || self.pop.as_ref().is_some_and(|s| s.page.has_wave())
     }
 
     /// Where an island goes to be over the edge of the screen, `pull` pixels to the side. A pill that lies on an upright bar
@@ -1527,7 +1533,13 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain(self.start.iter_mut().map(|b| &mut b.1)).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain(self.start.iter_mut().map(|b| &mut b.1))
+            .chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             soon(s.tick(now));
         }
         soon(self.band.as_ref().and_then(|b| b.tick(now).ok().flatten()));

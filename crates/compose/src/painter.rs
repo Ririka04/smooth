@@ -568,6 +568,23 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
         }
     }
+    /// A continuous open polyline with round caps and joins.
+    pub fn polyline(&self, pts: &[(f32, f32)], width: f32, col: Color) {
+        let Some((first, rest)) = pts.split_first() else { return };
+        if rest.is_empty() {
+            return;
+        }
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(v2(self.at_x(first.0), first.1), D2D1_FIGURE_BEGIN_HOLLOW);
+            for &(x, y) in rest {
+                s.AddLine(v2(self.at_x(x), y));
+            }
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+        }
+    }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
         if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {
