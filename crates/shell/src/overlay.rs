@@ -11,8 +11,9 @@ use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Thumbs};
 use smooth_core::color::Color;
-use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, SwitcherAt, TrayDrop};
+use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, StartStyle, SwitcherAt, TrayDrop};
 use smooth_core::layout::Seat;
+use smooth_core::start_bento::{self, BentoBody, StartPart, StartView};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::{strip_rect, Strip};
@@ -65,7 +66,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 }
 /// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
 pub fn floats(st: &State, w: &What) -> bool {
-    panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && st.cfg.search.start_at != StartAt::Pill)
+    panel_owner(w).is_some() && (st.cfg.bar.floats() || *w == What::Start && (st.cfg.search.start_style == StartStyle::Bento || st.cfg.search.start_at != StartAt::Pill))
 }
 
 /// The island that normally expands, even when the panel is set to float.
@@ -197,6 +198,7 @@ pub enum Slot {
     Note,
     Sheet,
     Pop,
+    Start(StartPart),
     Bar(Island),
 }
 
@@ -244,6 +246,8 @@ pub struct Overlay {
     strip: Option<Strip>,
     strip_tries: u8,
     pub bar: Vec<(Island, Surface)>,
+    pub start: Vec<(StartPart, Surface)>,
+    start_bounds: Option<Rect>,
     /// What takes each of them over the edge and back.
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
@@ -337,6 +341,8 @@ impl Overlay {
             strip: None,
             strip_tries: 0,
             bar: vec![],
+            start: vec![],
+            start_bounds: None,
             carriers: vec![],
             pop: None,
             sheet: None,
@@ -435,7 +441,7 @@ impl Overlay {
         self.feel(st)?;
         let mut done = Ok(());
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain(self.start.iter_mut().map(|b| &mut b.1)).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             // As in `refresh`, one that fails does not keep the others from it.
             done = done.and(s.redo(&cx, &self.style));
         }
@@ -724,9 +730,10 @@ impl Overlay {
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
 
+        let bento = panel.as_ref().filter(|p| p.what == What::Start && st.cfg.search.start_style == StartStyle::Bento);
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating =
-            |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet).map(|p| Panel { from: layout::anchored(&p.what, p.from, &places), ..p });
+            |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet && (sheet || bento.is_none())).map(|p| Panel { from: layout::anchored(&p.what, p.from, &places), ..p });
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
         let at_bar = st.cfg.switcher.place == SwitcherAt::Bar && panel.as_ref().is_some_and(|p| p.what == What::Switcher);
         let rect_of = |p: &Panel| place_of(st, &sh, cx.ctx, p, apps);
@@ -735,15 +742,70 @@ impl Overlay {
         let mut folder_icon = None;
         if let Some(p) = panel.as_ref().filter(|p| p.what == What::Start) {
             if let Some(f) = st.start_folder() {
-                let from = grown.and_then(|(i, _)| self.island(i)).unwrap_or_else(|| rect_of(p));
+                let from = if bento.is_some() {
+                    self.surface(Slot::Start(StartPart::Main)).map(|s| s.rect).unwrap_or_else(|| views::start_bento::bounds(st, cx.ctx, layout::anchored(&p.what, p.from, &places)))
+                } else {
+                    grown.and_then(|(i, _)| self.island(i)).unwrap_or_else(|| rect_of(p))
+                };
                 sheet = Some(Panel { what: What::StartFolder(f.id), monitor: p.monitor, from });
             }
             // On close, the state no longer carries the id but the retiring sheet still does.
             let change = sheet.as_ref().map(|p| &p.what).xor(self.sheet.as_ref().map(|s| &s.what));
             if let Some(What::StartFolder(id)) = change {
-                let parent = self.surface(grown.map_or(Slot::Pop, |(i, _)| Slot::Bar(i)));
+                let parent = if bento.is_some() {
+                    self.surface(Slot::Start(StartPart::Main))
+                } else {
+                    self.surface(grown.map_or(Slot::Pop, |(i, _)| Slot::Bar(i)))
+                };
                 folder_icon = parent.and_then(|s| s.folder_icon(*id, self.scale));
             }
+        }
+        // Reconcile the 8 Bento Start islands when active.
+        let mut old_start = std::mem::take(&mut self.start);
+        if let Some(p) = bento {
+            let anchor_rect = layout::anchored(&p.what, p.from, &places);
+            let bounds = views::start_bento::bounds(st, cx.ctx, anchor_rect);
+            self.start_bounds = Some(bounds);
+            let body_mode = if !st.draft(Field::Search).trim().is_empty() || st.start_view == StartView::Apps { BentoBody::One } else { BentoBody::Home };
+            let wanted = start_bento::bento_layout(bounds, body_mode, self.edge == Edge::Top);
+            let fresh_start = old_start.is_empty();
+            for (part, place) in wanted {
+                if let Some(i) = old_start.iter().position(|b| b.0 == part) {
+                    let (_, mut s) = old_start.remove(i);
+                    note(s.update(&cx, &What::StartPart(part), place.rect, dirty, motion.panel()));
+                    self.start.push((part, s));
+                } else {
+                    let make = || -> Result<Surface> {
+                        let s = Surface::new(&cx, &self.style, size, &What::StartPart(part), place.rect, (0.5, 0.5))?;
+                        let all = self.panels.Children()?;
+                        if self.sheet.is_some() || self.menu.is_some() {
+                            all.InsertAtBottom(&s.glass.root)?;
+                        } else {
+                            all.InsertAtTop(&s.glass.root)?;
+                        }
+                        Ok(s)
+                    };
+                    match make() {
+                        Ok(s) => {
+                            if fresh_start {
+                                let ((dx, dy), delay_ms) = start_bento::way_in(part, place.rect, Some(anchor_rect.center_point()));
+                                let delay = Duration::from_millis(delay_ms.round() as u64);
+                                note(s.glass.pop_in_staggered((dx * self.scale, dy * self.scale), delay, motion.panel(), motion.popover()));
+                            } else {
+                                note(s.glass.pop_in((place.rect.cx() * self.scale, place.rect.cy() * self.scale), motion.popover()));
+                            }
+                            self.start.push((part, s));
+                        }
+                        Err(e) => note(Err(e)),
+                    }
+                }
+            }
+        } else {
+            self.start_bounds = None;
+        }
+        for (_, s) in old_start {
+            note(s.glass.pop_out(motion.popover().mul_f32(0.8)));
+            self.leaving.push((s, None));
         }
         let popover = floating(&panel, false);
         let grows = if popover.as_ref().is_some_and(|p| centred(st, &p.what)) { (0.5, 0.5) } else { grow };
@@ -956,7 +1018,7 @@ impl Overlay {
     }
     /// After the screen was off: nothing may be left halfway.
     pub fn settle(&self) {
-        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter().map(|b| &b.1).chain(self.start.iter().map(|b| &b.1)).chain([&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().flatten()) {
             let _ = s.glass.settle();
         }
     }
@@ -1028,9 +1090,13 @@ impl Overlay {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
+        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain(self.start.iter().map(|b| &b.1)).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
+        }
+        if let Some(b) = self.start_bounds {
+            let r = px(b, k);
+            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (start_bento::RADIUS * k) as i32));
         }
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
@@ -1072,6 +1138,11 @@ impl Overlay {
                 out.push(Slot::Bar(*i));
             }
         }
+        for (p, s) in &mut self.start {
+            if std::mem::take(&mut s.swapped) {
+                out.push(Slot::Start(*p));
+            }
+        }
         for (slot, s) in [(Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::Note, &mut self.note)] {
             if let Some(s) = s {
                 if std::mem::take(&mut s.swapped) {
@@ -1090,6 +1161,7 @@ impl Overlay {
             Slot::Note => self.note.as_ref(),
             Slot::Sheet => self.sheet.as_ref(),
             Slot::Pop => self.pop.as_ref(),
+            Slot::Start(p) => self.start.iter().find(|b| b.0 == p).map(|b| &b.1),
             Slot::Bar(i) => self.bar.iter().find(|b| b.0 == i).map(|b| &b.1),
         }
     }
@@ -1101,6 +1173,7 @@ impl Overlay {
             Slot::Note => self.note.as_mut(),
             Slot::Sheet => self.sheet.as_mut(),
             Slot::Pop => self.pop.as_mut(),
+            Slot::Start(p) => self.start.iter_mut().find(|b| b.0 == p).map(|b| &mut b.1),
             Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1),
         }?;
         Some(f(&cx, surface))
@@ -1131,11 +1204,13 @@ impl Overlay {
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
-        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note];
+        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop];
+        slots.extend(self.start.iter().map(|b| Slot::Start(b.0)));
+        slots.push(Slot::Note);
         // An open panel covers its neighbours.
         let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
-        slots.into_iter().find_map(|s| {
+        if let Some(found) = slots.into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || {
                 let What::Island(i) = f.what else { return None };
@@ -1151,7 +1226,14 @@ impl Overlay {
             };
             let (lx, ly) = f.local(x, y).or_else(below)?;
             Some((s, f.page.hit(lx, ly)))
-        })
+        }) {
+            return Some(found);
+        }
+        // Protect the 12 DIP transparent gap between Bento islands so stray clicks do not dismiss Start.
+        if self.menu.is_none() && self.sheet.is_none() && self.start_bounds.is_some_and(|b| b.contains(x, y)) {
+            return Some((Slot::Start(StartPart::Main), None));
+        }
+        None
     }
     pub fn spot(&self, s: Slot, p: Place) -> Option<(&Spot, Rect)> {
         let f = self.surface(s)?;
@@ -1412,6 +1494,7 @@ impl Overlay {
     /// takes the topmost one under the pointer, and would find nothing but ours. Returns when to look again.
     fn fit(&mut self, now: Instant) -> Option<Instant> {
         let open = [&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
+            || !self.start.is_empty()
             || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
             || !self.leaving.is_empty()
             || !self.fading_drags.is_empty()
@@ -1444,7 +1527,7 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain(self.start.iter_mut().map(|b| &mut b.1)).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             soon(s.tick(now));
         }
         soon(self.band.as_ref().and_then(|b| b.tick(now).ok().flatten()));
@@ -1602,6 +1685,7 @@ mod tests {
     fn floating_panels_leave_their_islands_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
+        st.cfg.search.start_style = StartStyle::Classic;
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;
             for what in [What::Start, What::Home, What::Player, What::Clips, What::Code, What::Shot, What::Update] {
@@ -1654,7 +1738,10 @@ mod tests {
             (st.cfg.bar.floating_panels, st.cfg.bar.edge) = (floating && !edge.upright(), edge);
             for at in [StartAt::Pill, StartAt::Middle, StartAt::Button] {
                 st.cfg.search.start_at = at;
+                st.cfg.search.start_style = StartStyle::Classic;
                 assert_eq!(floats(&st, &What::Start), floating || at != StartAt::Pill);
+                st.cfg.search.start_style = StartStyle::Bento;
+                assert!(floats(&st, &What::Start));
                 assert_eq!(floats(&st, &What::Home), floating, "the others do not care");
             }
         }

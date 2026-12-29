@@ -169,6 +169,7 @@ const OWN: &str = "events.json";
 const STASH: &str = "stash.json";
 const SCREEN: &str = "screen.json";
 const HABITS: &str = "habits.json";
+const START_RECENT: &str = "start_recent.json";
 
 /// Where the agents of a program come from.
 #[derive(Default)]
@@ -191,6 +192,7 @@ pub struct Unsaved {
     pub stash: bool,
     pub screen: bool,
     pub habits: bool,
+    pub start_recent: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -449,6 +451,7 @@ impl App {
         st.stash.most = Some(st.cfg.feeds.remember);
         st.screen = store::load(&file(SCREEN));
         st.habits = store::load(&file(HABITS));
+        st.start_recent = store::load(&file(START_RECENT));
         st.contrast = util::contrast();
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
@@ -1776,6 +1779,7 @@ impl App {
                 let other: Vec<String> = gone.chain(new).map(|a| a.id.clone()).collect();
                 if !other.is_empty() {
                     st.icons.borrow_mut().retain(|k, _| !other.contains(k));
+                    st.icon_shades.borrow_mut().retain(|k, _| !other.contains(k));
                     self.dirty |= topic::ICONS;
                 }
                 st.apps = v;
@@ -1783,6 +1787,10 @@ impl App {
                 self.windows();
                 self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH;
+            }
+            Msg::NewApps(v) => {
+                st.new_apps = v;
+                self.dirty |= topic::APPS;
             }
             // Whoever writes may not be done yet.
             Msg::DataChanged => self.after(Tick::Reread, 300),
@@ -1914,16 +1922,17 @@ impl App {
                     self.agents(by, now);
                 }
             }
-            Msg::Wallpaper(small, accent, blurred) => {
+            Msg::Wallpaper(small, accent, blurred, hero) => {
                 let other = replace_pictures(&mut st.desktops, small);
                 let glass = replace_pictures(&mut self.walls, blurred);
+                let hero_changed = replace_pictures(&mut st.hero_wall, hero);
                 let accent = accent.unwrap_or(smooth_core::color::rgb(0x7aa2f7));
                 if accent != st.accent || glass {
                     st.accent = accent;
                     self.look();
                     self.restyle();
                 }
-                if other {
+                if other || hero_changed {
                     self.dirty |= topic::WALL;
                 }
             }
@@ -2780,6 +2789,7 @@ impl App {
         match w {
             What::Start => {
                 self.st.start_folder = None;
+                self.st.start_view = smooth_core::start_bento::StartView::Home;
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.st.can_hibernate = util::session::can_hibernate();
@@ -3672,6 +3682,9 @@ impl App {
         if u.habits {
             ok &= to.save(file(HABITS), &st.habits).is_ok();
         }
+        if u.start_recent {
+            ok &= to.save(file(START_RECENT), &st.start_recent).is_ok();
+        }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
@@ -3688,6 +3701,7 @@ impl App {
             Some(STASH) => u.stash = true,
             Some(SCREEN) => u.screen = true,
             Some(HABITS) => u.habits = true,
+            Some(START_RECENT) => u.start_recent = true,
             _ => return,
         }
         self.after(Tick::Save, 30_000);

@@ -290,7 +290,11 @@ impl Body {
                 if fresh || was_group != group || layer.stale() || prev.w != r.w || prev.h != r.h {
                     layer.paint(cell.w, cell.h, cx.scale, |p| {
                         let ui = Ui::new(p, cx.st, cx.ctx);
-                        views::start::paint_tile(&ui, ui.p.area(), tile, d.preview(i));
+                        if matches!(w, What::StartPart(_)) {
+                            views::start_bento::paint_tile(&ui, ui.p.area(), tile, d.preview(i));
+                        } else {
+                            views::start::paint_tile(&ui, ui.p.area(), tile, d.preview(i));
+                        }
                     })?;
                 }
                 if prev != r {
@@ -922,7 +926,14 @@ impl Page {
 
     pub fn drag_icon(&self, cx: &Cx, tile: &smooth_core::start::Tile) -> Result<DragIcon> {
         let layer = cx.gfx.layer()?;
-        layer.paint(DRAG_SIZE, DRAG_SIZE, cx.scale, |p| views::start::drag_icon(&Ui::new(p, cx.st, cx.ctx), tile))?;
+        layer.paint(DRAG_SIZE, DRAG_SIZE, cx.scale, |p| {
+            let ui = Ui::new(p, cx.st, cx.ctx);
+            if cx.st.cfg.search.start_style == smooth_core::config::StartStyle::Bento {
+                views::start_bento::drag_icon(&ui, tile);
+            } else {
+                views::start::drag_icon(&ui, tile);
+            }
+        })?;
         layer.visual.SetOpacity(0.85)?;
         self.above.Children()?.InsertAtTop(&layer.visual)?;
         Ok(DragIcon { host: self.above.clone(), layer })
@@ -1202,7 +1213,12 @@ impl Surface {
         let body = self.page.body.as_ref()?;
         let index = body.out.spots.iter().position(|s| matches!(s.act, Act::StartTile(Tile::Folder(f)) if f == id))?;
         let at = Place::Body(index);
-        let icon = views::start::tile_icon(self.page.place(at)?);
+        let spot = self.page.place(at)?;
+        let icon = if matches!(self.what, What::StartPart(_)) {
+            views::start_bento::tile_icon(spot)
+        } else {
+            views::start::tile_icon(spot)
+        };
         self.page.in_view(at, icon).then(|| Shape { rect: px(icon.offset(self.rect.x, self.rect.y), scale), radius: views::start::FOLDER_RADIUS * scale })
     }
     pub fn unfold(&self, cx: &Cx, icon: Option<Shape>) -> Result<()> {

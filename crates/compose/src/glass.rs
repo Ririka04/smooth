@@ -428,6 +428,21 @@ impl Glass {
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
     }
+    /// Fade, scale, and spring in from an offset with an optional stagger delay.
+    pub fn pop_in_staggered(&self, offset: (f32, f32), delay: Duration, spring: Option<Spring>, fade_time: Duration) -> Result<()> {
+        self.show()?;
+        if fade_time.is_zero() && spring.is_none() {
+            return Ok(());
+        }
+        let r = self.target().rect;
+        self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
+        if spring.is_some() {
+            go(&self.root, h!("Offset.X"), Some(offset.0), 0.0, spring, delay)?;
+            go(&self.root, h!("Offset.Y"), Some(offset.1), 0.0, spring, delay)?;
+        }
+        fade(&self.root, Some(0.0), 1.0, fade_time, delay)?;
+        scale(&self.root, Some(0.94), 1.0, spring, delay)
+    }
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {
             return self.hide();

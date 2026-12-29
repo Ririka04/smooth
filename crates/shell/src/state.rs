@@ -15,6 +15,7 @@ use smooth_core::jumps::Group;
 use smooth_core::lyrics::{self, Line};
 use smooth_core::release::{Release, Version};
 use smooth_core::start::{Folder, StartPins, Tile};
+use smooth_core::start_bento::{RecentEntry, StartPart, StartView};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
 use smooth_core::tasks::{Aside, Task};
@@ -37,6 +38,7 @@ pub enum What {
     /// The whole month, which the clock can open.
     Calendar,
     Start,
+    StartPart(StartPart),
     StartFolder(u32),
     Code,
     /// What was copied, to choose from.
@@ -260,6 +262,10 @@ pub enum Act {
     Unpin(String),
     StartPin(String, bool),
     StartTile(Tile),
+    StartView(StartView),
+    StartRecent(usize),
+    StartRecentForget(usize),
+    StartRecentClear,
     EditFolder(u32),
     Ungroup(u32),
     /// Put an app into a folder, or into a new one together with another.
@@ -750,6 +756,11 @@ pub struct State {
     pub field: Option<Field>,
     pub results: Vec<Hit>,
     pub start_folder: Option<u32>,
+    pub start_view: StartView,
+    pub start_recent: Vec<RecentEntry>,
+    pub new_apps: Vec<String>,
+    pub hero_wall: HashMap<isize, Rc<Bitmap>>,
+    pub icon_shades: RefCell<HashMap<String, Option<Color>>>,
     /// The folders that are open in the list of all apps.
     pub open_folders: std::collections::BTreeSet<String>,
     pub pin_drag: Option<smooth_core::start::Drag>,
@@ -947,6 +958,11 @@ impl State {
             field: None,
             results: vec![],
             start_folder: None,
+            start_view: StartView::Home,
+            start_recent: vec![],
+            new_apps: vec![],
+            hero_wall: Default::default(),
+            icon_shades: Default::default(),
             open_folders: Default::default(),
             pin_drag: None,
             clips: vec![],
@@ -1098,6 +1114,17 @@ impl State {
                 None
             }
         }
+    }
+    /// Dominant accent colour of a loaded icon (cached; waits until the bitmap is loaded).
+    pub fn icon_shade(&self, key: &str) -> Option<Color> {
+        let resolved = self.profile(key).map_or(key, |p| if p.icon.is_empty() { &p.app } else { &p.icon });
+        if let Some(cached) = self.icon_shades.borrow().get(resolved) {
+            return *cached;
+        }
+        let bmp = self.icon(resolved)?;
+        let shade = smooth_core::color::icon_accent_bgra(&bmp.bgra);
+        self.icon_shades.borrow_mut().insert(resolved.to_string(), shade);
+        shade
     }
     /// The picture for an app: the one chosen for it, or its own as long as that one is not there.
     pub fn app_icon(&self, id: &str) -> Option<Rc<Bitmap>> {

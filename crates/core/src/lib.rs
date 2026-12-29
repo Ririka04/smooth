@@ -35,6 +35,7 @@ pub mod removal;
 pub mod search;
 pub mod secrets;
 pub mod start;
+pub mod start_bento;
 pub mod stash;
 pub mod stats;
 pub mod store;

@@ -429,6 +429,35 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
+    /// Gradient along an arbitrary direction (`from` -> `to` in painter DIP coordinates).
+    pub fn fill_gradient_dir(&self, a: Rect, radius: f32, stops: &[(f32, Color)], from: (f32, f32), to: (f32, f32)) {
+        if a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let q = radius.min(a.w / 2.0).min(a.h / 2.0);
+        let start = (self.at_x(from.0), from.1);
+        let end = (self.at_x(to.0), to.1);
+        let a = self.at(a);
+        if let Some(b) = self.gradient(stops, start, end) {
+            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
+        }
+    }
+    /// Soft radial glow centred at `(cx, cy)` fading to transparent at `radius`.
+    pub fn glow(&self, cx: f32, cy: f32, radius: f32, col: Color) {
+        if col.a <= 0.0 || radius <= 0.0 {
+            return;
+        }
+        let at = v2(self.at_x(cx), cy);
+        unsafe {
+            let s = [D2D1_GRADIENT_STOP { position: 0.0, color: c(col) }, D2D1_GRADIENT_STOP { position: 1.0, color: c(col.alpha(0.0)) }];
+            let Ok(rt) = self.dc.cast::<ID2D1RenderTarget>() else { return };
+            let Ok(col_stops) = rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: at, gradientOriginOffset: v2(0.0, 0.0), radiusX: radius, radiusY: radius };
+            if let Ok(b) = self.dc.CreateRadialGradientBrush(&props, None, &col_stops) {
+                self.dc.FillEllipse(&D2D1_ELLIPSE { point: at, radiusX: radius, radiusY: radius }, &b);
+            }
+        }
+    }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
         let a = self.at(a).inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);

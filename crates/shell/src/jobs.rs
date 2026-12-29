@@ -93,6 +93,7 @@ pub enum Msg {
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
+    NewApps(Vec<String>),
     /// Installed apps changed on this computer.
     AppsChanged,
     /// Something was written in our own folder, by us or by somebody else.
@@ -121,7 +122,7 @@ pub enum Msg {
     /// The agents of a program, if they could be read, and the files that tell about them where they are not always the same.
     Agents(Maker, Option<Vec<Agent>>, Vec<PathBuf>),
     /// The desktop picture of every screen, the accent colour of the main one, and blurred pictures for the glass.
-    Wallpaper(Vec<(isize, Pixels)>, Option<Color>, Vec<(isize, Pixels)>),
+    Wallpaper(Vec<(isize, Pixels)>, Option<Color>, Vec<(isize, Pixels)>, Vec<(isize, Pixels)>),
     /// The wallpaper may have changed.
     DesktopChanged,
     Wallpapers(Vec<String>),
@@ -345,9 +346,11 @@ pub fn apps(link: &Link, folders: bool) {
             }
         }
         v.sort_by_cached_key(|a| smooth_core::search::plain(&a.name));
+        let newly = os::apps::newly_added(&v);
         // A newer scan has started in the meantime.
         if APPS.load(SeqCst) == turn {
             link.send(Msg::Apps(v));
+            link.send(Msg::NewApps(newly));
         }
     });
 }
@@ -786,7 +789,7 @@ pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: b
     let link = link.clone();
     let turn = LOOK.fetch_add(1, SeqCst) + 1;
     thread("wallpaper", move || {
-        let (mut small, mut accent, mut blurred) = (vec![], None, vec![]);
+        let (mut small, mut accent, mut blurred, mut hero) = (vec![], None, vec![], vec![]);
         for (id, x, y, w, h) in screens {
             let now = os::wallpaper::current(x + w / 2, y + h / 2);
             let k = SMALL / w.max(h).max(1) as f32;
@@ -795,6 +798,9 @@ pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: b
                 accent = smooth_core::color::accent(&p.rgba());
             }
             small.push((id, p));
+            if let Some(hb) = os::wallpaper::hero_band(&now) {
+                hero.push((id, hb));
+            }
             if blur {
                 let mut p = os::wallpaper::pixels(&now, (w / 8).max(1) as u32, (h / 8).max(1) as u32);
                 p.blur(9);
@@ -803,7 +809,7 @@ pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: b
         }
         // Drop the result if a newer check has started.
         if LOOK.load(SeqCst) == turn {
-            link.send(Msg::Wallpaper(small, accent, blurred));
+            link.send(Msg::Wallpaper(small, accent, blurred, hero));
         }
     });
 }

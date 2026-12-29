@@ -171,7 +171,13 @@ impl App {
             }
             Act::One(id, w) => self.turn_to(&self.st.icon_of(&id, w), &[w]),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
-            Act::Launch(id) => self.launch(id, false),
+            Act::Launch(id) => {
+                if self.panel() == Some(&What::Start) {
+                    let name = self.st.app_name(&id);
+                    self.record_start_recent(name, smooth_core::start_bento::RecentKind::App(id.clone()));
+                }
+                self.launch(id, false);
+            }
             Act::Admin(id) => self.launch(id, true),
             Act::Jump(exe, args) => {
                 self.expect();
@@ -202,8 +208,38 @@ impl App {
             Act::StartPin(id, on) => {
                 self.arrange(|p| p.set_pin(&id, on));
             }
-            Act::StartTile(Tile::App(id)) => self.launch(id, false),
+            Act::StartTile(Tile::App(id)) => {
+                if self.panel() == Some(&What::Start) {
+                    let name = self.st.app_name(&id);
+                    self.record_start_recent(name, smooth_core::start_bento::RecentKind::App(id.clone()));
+                }
+                self.launch(id, false);
+            }
             Act::StartTile(Tile::Folder(id)) => self.show_folder(Some(id)),
+            Act::StartView(v) => {
+                self.st.start_view = v;
+                self.show_focus(None);
+                self.dirty |= topic::VIEW;
+            }
+            Act::StartRecent(i) => {
+                if let Some(entry) = self.st.start_recent.get(i).cloned() {
+                    self.record_start_recent(entry.name.clone(), entry.kind.clone());
+                    match entry.kind {
+                        smooth_core::start_bento::RecentKind::App(id) => self.launch(id, false),
+                        smooth_core::start_bento::RecentKind::File(path) => self.act(Act::Url(path), at),
+                    }
+                }
+            }
+            Act::StartRecentForget(i) => {
+                smooth_core::start_bento::remove_recent(&mut self.st.start_recent, i);
+                self.unsaved.start_recent = true;
+                self.dirty |= topic::SEARCH;
+            }
+            Act::StartRecentClear => {
+                smooth_core::start_bento::clear_recent(&mut self.st.start_recent);
+                self.unsaved.start_recent = true;
+                self.dirty |= topic::SEARCH;
+            }
             Act::EditFolder(id) => {
                 self.show_folder(Some(id));
                 let Some(f) = self.st.start_folder() else { return };
@@ -492,6 +528,11 @@ impl App {
             Act::Result(i) => {
                 if let Some(h) = self.st.results.get(i).cloned() {
                     self.chose(&h);
+                    if self.panel() == Some(&What::Start) {
+                        if let IconRef::File(p) = &h.icon {
+                            self.record_start_recent(h.title.clone(), smooth_core::start_bento::RecentKind::File(p.clone()));
+                        }
+                    }
                     self.act(h.act, at);
                 }
             }
@@ -955,6 +996,11 @@ impl App {
     }
     fn copy_code(&self, t: &str) -> bool {
         self.run.hands_off || clipboard::write_secret(self.link_host(), t)
+    }
+    /// Record an app or file opened from Start/Search into the Bento Recent list.
+    pub fn record_start_recent(&mut self, name: String, kind: smooth_core::start_bento::RecentKind) {
+        smooth_core::start_bento::record_recent(&mut self.st.start_recent, smooth_core::start_bento::RecentEntry { name, kind });
+        self.unsaved.start_recent = true;
     }
     /// Remember what was picked for what was typed.
     pub fn chose(&mut self, h: &Hit) {

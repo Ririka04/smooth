@@ -170,6 +170,13 @@ choice!(
     /// Where Start opens: out of the pill, in the middle of the screen, or at its button.
     StartAt { Pill, Middle, Button }
 );
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartStyle {
+    Classic,
+    #[default]
+    Bento,
+}
 choice!(
     /// What the Start button looks like. `Picture`: the one chosen for it under `icons`.
     StartButton { Smooth, Squares, Picture, Hidden }
@@ -980,6 +987,7 @@ pub struct SearchCfg {
     pub everything: bool,
     /// The Windows key and the button open the Start menu of Windows.
     pub windows_start: bool,
+    pub start_style: StartStyle,
     pub start_at: StartAt,
     pub start_size: StartSize,
     pub pinned: bool,
@@ -1250,6 +1258,7 @@ impl Default for SearchCfg {
             files: true,
             everything: false,
             windows_start: false,
+            start_style: StartStyle::Bento,
             start_at: StartAt::Pill,
             start_size: StartSize::Normal,
             pinned: true,

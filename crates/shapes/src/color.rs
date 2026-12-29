@@ -112,6 +112,39 @@ pub fn accent(rgba: &[u8]) -> Option<Color> {
     Some(vivid(c))
 }
 
+/// Extract a saturated accent colour from a premultiplied BGRA buffer (e.g. an app icon).
+/// Returns `None` for grey, transparent, or empty buffers.
+pub fn icon_accent_bgra(bgra: &[u8]) -> Option<Color> {
+    const MIN_SAT: f32 = 0.18;
+    let (mut sr, mut sg, mut sb, mut sw, mut sat_sum, mut n) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
+    for px in bgra.as_chunks::<4>().0 {
+        let a = px[3];
+        if a < 0x80 {
+            continue;
+        }
+        let af = a as f32;
+        let (b, g, r) = ((px[0] as f32 / af).min(1.0), (px[1] as f32 / af).min(1.0), (px[2] as f32 / af).min(1.0));
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let s = if max > 0.0 { d / max } else { 0.0 };
+        let v = max;
+        let w = s * s * v;
+        sr += r * w;
+        sg += g * w;
+        sb += b * w;
+        sw += w;
+        sat_sum += s;
+        n += 1.0;
+    }
+    if n == 0.0 || sw == 0.0 || sat_sum / n < MIN_SAT {
+        return None;
+    }
+    let avg = Color { r: sr / sw, g: sg / sw, b: sb / sw, a: 1.0 };
+    let (h, s, l) = avg.hsl();
+    Some(Color::from_hsl(h, s.clamp(0.55, 0.90), l.clamp(0.45, 0.65)))
+}
+
 /// Same hue, in the range where it works as an accent on dark and light glass.
 pub fn vivid(c: Color) -> Color {
     let (h, s, l) = c.hsl();
@@ -345,5 +378,19 @@ mod tests {
                 assert!(p.on_accent.contrast(p.accent) > 3.0, "hue {h} dark {dark}: {}", p.on_accent.contrast(p.accent));
             }
         }
+    }
+    #[test]
+    fn icon_accent_unpremultiplies_bgra_and_ignores_grey_or_clear() {
+        let clear = [0u8; 4 * 300];
+        let red_bgra: Vec<u8> = [30, 30, 220, 255].repeat(100);
+        let c = icon_accent_bgra(&[clear.as_slice(), red_bgra.as_slice()].concat()).expect("mostly clear, and red");
+        assert!(c.r > 0.7 && c.g < 0.35 && c.b < 0.35, "{c:?}");
+        // Semi-transparent premultiplied blue [128, 0, 0, 128] -> un-premultiplied pure blue (0, 0, 1).
+        let semi_blue: Vec<u8> = [128, 0, 0, 128].repeat(100);
+        let b = icon_accent_bgra(&semi_blue).expect("semi-transparent blue");
+        assert!(b.b > 0.7 && b.r < 0.25 && b.g < 0.25, "{b:?}");
+        assert_eq!(icon_accent_bgra(&[120, 120, 120, 255].repeat(50)), None);
+        assert_eq!(icon_accent_bgra(&clear), None);
+        assert_eq!(icon_accent_bgra(&[]), None);
     }
 }

@@ -82,6 +82,23 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
     Pixels { w, h, bgra: out }
 }
 
+/// High-resolution horizontal band of the desktop wallpaper (3.2:1) for the Start Hero card.
+pub fn hero_band(p: &Picture) -> Option<Pixels> {
+    match p {
+        Picture::File(f) => Some(band(&image::load(f, 1280).ok()?)),
+        Picture::Colour(..) => None,
+    }
+}
+
+fn band(i: &Pixels) -> Pixels {
+    const SHAPE: f32 = 3.2;
+    const UP: f32 = 0.42;
+    let keep = ((i.w as f32 / SHAPE).round() as u32).clamp(1, i.h.max(1));
+    let from = ((i.h.saturating_sub(keep)) as f32 * UP) as u32;
+    let row = i.w as usize * 4;
+    Pixels { w: i.w, h: keep, bgra: i.bgra[from as usize * row..(from + keep) as usize * row].to_vec() }
+}
+
 /// Reports possible wallpaper changes. Slideshow changes are not broadcast reliably, but Windows writes
 /// them to this registry key.
 pub fn watch(post: Post<()>) {
@@ -165,5 +182,14 @@ mod tests {
         assert_eq!([at(1280, 720), at(320, 1980), at(2240, 1980)], [[0], [1], [2]]);
         assert_eq!((at(1279, 1440), at(1280, 1440)), (vec![1], vec![2]), "the edge between two screens");
         assert!(at(-700, 0).is_empty());
+    }
+    #[test]
+    fn hero_band_crops_wide_strip_above_middle() {
+        let px: Vec<u8> = (0..90u8).flat_map(|y| [y; 160 * 4]).collect();
+        let img = Pixels { w: 160, h: 90, bgra: px };
+        let cut = band(&img);
+        assert_eq!((cut.w, cut.h), (160, 50));
+        assert_eq!(cut.bgra.len(), 160 * 50 * 4);
+        assert_eq!(cut.bgra[0], 16);
     }
 }

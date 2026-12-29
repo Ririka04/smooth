@@ -315,7 +315,7 @@ pub fn steam() -> Vec<App> {
 
 fn item(id: &str) -> Result<IShellItem> {
     unsafe {
-        let direct = id.contains(":\\") || id.starts_with("\\\\") || id.starts_with("::");
+        let direct = id.contains(":\\") || id.starts_with("\\\\") || id.starts_with("::") || id.starts_with("shell:");
         let p = if direct { id.to_string() } else { format!("shell:AppsFolder\\{id}") };
         let listed = SHCreateItemFromParsingName(&HSTRING::from(p), None);
         listed.or_else(|e| if id == EXPLORER { SHCreateItemFromParsingName(&HSTRING::from(crate::util::explorer()), None) } else { Err(e) })
@@ -372,6 +372,57 @@ fn bare(id: &str, px: i32, light: bool) -> Option<Pixels> {
         let best = unplated(names.iter().map(String::as_str), &stem, px as u32, light)?;
         image::load(&dir.join(best).to_string_lossy(), px as u32).ok()
     })
+}
+
+/// Ids of recently installed apps (newest first), scanning Start Menu shortcuts and Store package folders.
+pub fn newly_added(apps: &[App]) -> Vec<String> {
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+    const DEEPEST: usize = 4;
+
+    fn note_shortcuts(dir: &Path, deeper: usize, out: &mut HashMap<String, SystemTime>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            let path = e.path();
+            if kind.is_dir() && deeper > 0 {
+                note_shortcuts(&path, deeper - 1, out);
+            } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                if let (Some(name), Ok(at)) = (path.file_stem(), e.metadata().and_then(|m| m.created())) {
+                    out.insert(name.to_string_lossy().to_lowercase(), at);
+                }
+            }
+        }
+    }
+
+    let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut shortcuts = HashMap::new();
+    for root in [env("ProgramData"), env("APPDATA")].into_iter().flatten() {
+        note_shortcuts(&root.join(r"Microsoft\Windows\Start Menu\Programs"), DEEPEST, &mut shortcuts);
+    }
+    let packages = env("LOCALAPPDATA").map(|p| p.join("Packages"));
+    let since = |app: &App| match app.id.split_once('!') {
+        Some((family, _)) => std::fs::metadata(packages.as_ref()?.join(family)).ok()?.created().ok(),
+        None => shortcuts.get(&app.name.to_lowercase()).copied(),
+    };
+    let install_secs = reg_u32(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "InstallDate").unwrap_or(0);
+    let windows = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(install_secs));
+    newest(apps, since, SystemTime::now(), windows)
+}
+
+fn newest(apps: &[App], since: impl Fn(&App) -> Option<std::time::SystemTime>, now: std::time::SystemTime, windows: std::time::SystemTime) -> Vec<String> {
+    use std::time::Duration;
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const NEW_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+    const MOST: usize = 6;
+    let is_app = |app: &App| {
+        let name = app.name.to_lowercase();
+        !app.id.starts_with("http") && !["uninstall", "readme", "release notes", "website", "manual"].iter().any(|w| name.contains(w))
+    };
+    let first = (now.checked_sub(NEW_FOR).unwrap_or(std::time::UNIX_EPOCH)).max(windows + DAY);
+    let mut found: Vec<(std::time::SystemTime, &App)> = apps.iter().filter(|a| is_app(a)).filter_map(|a| Some((since(a)?, a))).filter(|(at, _)| *at >= first).collect();
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    found.into_iter().take(MOST).map(|(_, a)| a.id.clone()).collect()
 }
 
 /// The icon of an app id or of any file. `px` is the wanted size in pixels, `light` what it is to be seen on.
@@ -1103,5 +1154,19 @@ mod tests {
         let _ = std::fs::remove_file(&at);
         assert_eq!(target.to_lowercase(), format!(r"{windows}\System32\cmd.exe").to_lowercase());
         assert_eq!(args, format!(r#"/k dir "{windows}\Fonts""#));
+    }
+    #[test]
+    fn newly_added_keeps_newest_real_apps() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let day = Duration::from_secs(86_400);
+        let now = UNIX_EPOCH + day * 20_000;
+        let app = |n: &str| App { id: n.to_lowercase(), name: n.into(), ..Default::default() };
+        let ages = std::collections::HashMap::from([("Editor", 3u64), ("Game", 1), ("Old", 90), ("Uninstall Game", 1)]);
+        let since = |a: &App| ages.get(a.name.as_str()).map(|d| now - day * *d as u32);
+        let apps = ["Editor", "Old", "Game", "Uninstall Game", "Unknown"].map(app);
+        assert_eq!(newest(&apps, since, now, UNIX_EPOCH), ["game", "editor"]);
+        let ages2 = std::collections::HashMap::from([("Editor", 5u64), ("Game", 2)]);
+        let since2 = |a: &App| ages2.get(a.name.as_str()).map(|d| now - day * *d as u32);
+        assert_eq!(newest(&apps, since2, now, now - day * 5), ["game"]);
     }
 }

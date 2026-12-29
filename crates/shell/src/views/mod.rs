@@ -8,6 +8,7 @@ pub mod note;
 pub mod quick;
 pub mod settings;
 pub mod start;
+pub mod start_bento;
 pub mod switcher;
 pub mod update;
 pub mod welcome;
@@ -63,7 +64,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Player => tr("Music").into(),
         What::StartFolder(_) => st.start_folder().map_or_else(|| tr("Folder").into(), |f| f.name.clone()),
         What::Calendar => tr("Calendar").into(),
-        What::Start => tr("Start").into(),
+        What::Start | What::StartPart(_) => tr("Start").into(),
         What::Code => tr("Login code").into(),
         What::Clips => tr("Clipboard").into(),
         What::Shot => tr("Screenshot").into(),
@@ -111,6 +112,18 @@ pub fn topics(w: &What) -> u32 {
         What::Home => MEDIA | SOUND | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Player => MEDIA | SOUND | ICONS | VIEW,
         What::Start | What::StartFolder(_) => SEARCH | ICONS | APPS | EDIT | VIEW,
+        What::StartPart(p) => {
+            use smooth_core::start_bento::StartPart::*;
+            match p {
+                Hero => CLOCK | WALL | VIEW,
+                Now => MEDIA | CLOCK | ICONS | VIEW,
+                Recent => SEARCH | ICONS | APPS | VIEW,
+                Main => SEARCH | ICONS | APPS | VIEW,
+                Account => ICONS | VIEW,
+                Field => EDIT | SEARCH | VIEW,
+                Settings | Power => VIEW,
+            }
+        }
         What::Calendar => AGENDA | CLOCK | EDIT | VIEW,
         What::Code => PILL | VIEW,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
@@ -190,6 +203,14 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Clips => (format!("clips{}", st.peek), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).trim().is_empty()), String::new()),
+        What::StartPart(p) => {
+            use smooth_core::start_bento::StartPart;
+            match p {
+                StartPart::Main => (format!("bento_main:{}:{:?}", st.draft(Field::Search).trim().is_empty(), st.start_view), String::new()),
+                StartPart::Now => (format!("bento_now:{}", st.track.is_some()), String::new()),
+                _ => (format!("bento_{p:?}"), String::new()),
+            }
+        }
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(_) if settings::finding(st) => ("settings".into(), "find".into()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
@@ -207,6 +228,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Player => home::player_size(st),
         What::Calendar => home::month_size(st, ctx),
         What::Start => start::size(st, ctx),
+        What::StartPart(_) => (0.0, 0.0),
         What::StartFolder(_) => start::folder_size(st, ctx),
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
@@ -240,6 +262,13 @@ pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
+        What::StartPart(p) => {
+            use smooth_core::start_bento::{BAR, RADIUS, StartPart};
+            match p {
+                StartPart::Account | StartPart::Field | StartPart::Settings | StartPart::Power => BAR / 2.0,
+                _ => RADIUS,
+            }
+        }
         What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
         _ => 28.0,
     };
@@ -253,6 +282,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Player => home::draw_player(ui),
         What::Calendar => home::month(ui),
         What::Start => start::draw(ui),
+        What::StartPart(p) => start_bento::draw(ui, *p),
         What::StartFolder(_) => start::folder(ui),
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
@@ -283,6 +313,7 @@ pub fn body(ui: &mut Ui, w: &What) {
     match w {
         What::Home | What::Player => home::body(ui),
         What::Start => start::body(ui),
+        What::StartPart(smooth_core::start_bento::StartPart::Main) => start_bento::body(ui),
         What::StartFolder(_) => start::folder_body(ui),
         What::Clips => clips::body(ui),
         What::Quick(q) => quick::body(ui, *q),

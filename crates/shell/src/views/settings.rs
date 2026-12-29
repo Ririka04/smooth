@@ -452,6 +452,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "search.files",
             "search.everything",
             "search.windows_start",
+            "search.start_style",
             "search.start_at",
             "search.start_size",
             "search.pinned",
@@ -1064,6 +1065,16 @@ fn search(l: &mut List) {
     }
     l.choose(tr("Start button"), if now == StartButton::Hidden && cfg.general.win_key { tr("The Windows key still opens Start") } else { "" }, &buttons);
     l.toggle(tr("Use the Start menu of Windows"), if cfg.general.search_key { tr("Win+S still opens this one") } else { "" }, cfg.search.windows_start, |c| c.search.windows_start ^= true);
+    l.pick(
+        super::start_bento::label_of("Start menu style"),
+        "",
+        picks!(
+            cfg.search.start_style,
+            search.start_style;
+            super::start_bento::label_of("Bento") => StartStyle::Bento,
+            super::start_bento::label_of("Classic") => StartStyle::Classic
+        ),
+    );
     // Floating panels are at their buttons, and so is Start then.
     let places = [(tr("At the pill"), StartAt::Pill), (tr("In the middle"), StartAt::Middle), (tr("At its button"), StartAt::Button)];
     let places = &places[cfg.bar.floats() as usize..];
