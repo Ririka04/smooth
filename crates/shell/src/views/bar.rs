@@ -147,6 +147,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.tip = match i {
             // A number alone says neither which limit it is nor whether that much is used or left.
             Island::Ai => Some(s.detail.clone()).filter(|d| !d.is_empty()),
+            Island::Devices => Some(s.detail.clone()).filter(|d| !d.is_empty()),
             Island::ShowDesktop => Some(s.label.clone()),
             // What was left out, and which number it is.
             i if i.meter() && (upright || st.cfg.bar.meters != Meters::Full) => Some(format!("{} · {}", s.label, s.detail)),
@@ -224,6 +225,22 @@ fn detail(st: &State, i: Island, monitor: isize) -> String {
                 .collect();
             all.join(comma())
         }
+        Island::Devices => {
+            let items: Vec<String> = st
+                .wireless
+                .devices
+                .iter()
+                .map(|d| match d.power {
+                    smooth_core::wireless::PowerState::Charging => format!("{} ({})", d.name, tr("Charging")),
+                    smooth_core::wireless::PowerState::Battery(p) => format!("{} {}", d.name, smooth_core::i18n::percent(p)),
+                })
+                .collect();
+            if items.is_empty() {
+                tr("No wireless devices").into()
+            } else {
+                items.join(comma())
+            }
+        }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
         Island::Pill if st.pill(monitor) == Pill::Idle => match &st.weather {
             Some(w) if st.cfg.pill.at_rest == AtRest::Weather => degrees(st, w.temp) + comma() + super::widgets::sky_name(w.sky),
@@ -256,6 +273,7 @@ fn whole(st: &State, i: Island, monitor: isize) -> Option<(String, Act)> {
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
+        Island::Devices => w("Wireless devices"),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
@@ -463,6 +481,19 @@ pub fn battery_color(b: &smooth_platform::power::Battery, c: &Palette, rest: Col
     } else {
         rest
     }
+}
+
+pub fn wireless_tier_color(tier: smooth_core::wireless::BatteryTier, c: &Palette) -> Color {
+    use smooth_core::wireless::BatteryTier;
+    match tier {
+        BatteryTier::Charging | BatteryTier::High => c.good,
+        BatteryTier::Mid => c.warn,
+        BatteryTier::Low => c.bad,
+    }
+}
+
+pub fn wireless_low_pulse_alpha(step: u8) -> f32 {
+    0.45 + 0.55 * (0.5 + 0.5 * (step as f32 * 0.28).sin())
 }
 
 pub fn device_glyph(k: DeviceKind) -> char {
@@ -945,6 +976,79 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             if quiet && all.last().is_some_and(|x| !x.1.is_empty()) {
                 f.x += edge;
                 return;
+            }
+        }
+        Island::Devices => {
+            use smooth_core::wireless::{tier, BatteryTier, PowerState};
+            let list = &st.wireless.devices;
+            if list.is_empty() {
+                if st.wireless.scanning && !f.down {
+                    f.icon(g::REFRESH, 13.0, c.accent);
+                    f.gap(6.0);
+                    f.text(tr("Scanning…"), 12.5, 500, c.dim);
+                } else {
+                    f.x -= before;
+                    f.add(f.h, |ui, r| ui.p.icon(g::BLUETOOTH, r, 15.0, c.dim));
+                    return;
+                }
+            } else if f.down {
+                for (idx, d) in list.iter().enumerate() {
+                    if idx > 0 {
+                        f.gap(4.0);
+                        f.add(1.0, |ui, r| ui.p.fill(r.center(18.0, 1.0), 0.5, c.line));
+                        f.gap(4.0);
+                    }
+                    let t = tier(d.power);
+                    let pulse = if t == BatteryTier::Low { wireless_low_pulse_alpha(st.wireless.pulse_step) } else { 1.0 };
+                    let col = wireless_tier_color(t, &c).alpha(pulse);
+                    let icon_col = match t {
+                        BatteryTier::Charging => c.good,
+                        BatteryTier::Low => col,
+                        _ => c.text,
+                    };
+                    let val = match d.power {
+                        PowerState::Charging => 1.0,
+                        PowerState::Battery(p) => p as f32 / 100.0,
+                    };
+                    f.add(24.0, |ui, r| {
+                        ui.p.ring(r.cx(), r.cy(), 10.5, 2.3, val, col, c.track);
+                        ui.p.icon(device_glyph(d.kind), r, 10.0, icon_col);
+                    });
+                    f.step(3.0);
+                    match d.power {
+                        PowerState::Charging => f.add(16.0, |ui, r| ui.p.icon(g::BOLT, r, 13.0, c.good)),
+                        PowerState::Battery(p) => f.text(&smooth_core::i18n::percent(p), 12.0, 600, col),
+                    }
+                }
+            } else {
+                for (idx, d) in list.iter().enumerate() {
+                    if idx > 0 {
+                        f.gap(6.0);
+                        f.add(1.0, |ui, r| ui.p.fill(rect(r.x, r.cy() - 8.0, 1.0, 16.0), 0.5, c.line));
+                        f.gap(6.0);
+                    }
+                    let t = tier(d.power);
+                    let pulse = if t == BatteryTier::Low { wireless_low_pulse_alpha(st.wireless.pulse_step) } else { 1.0 };
+                    let col = wireless_tier_color(t, &c).alpha(pulse);
+                    let icon_col = match t {
+                        BatteryTier::Charging => c.good,
+                        BatteryTier::Low => col,
+                        _ => c.text,
+                    };
+                    let val = match d.power {
+                        PowerState::Charging => 1.0,
+                        PowerState::Battery(p) => p as f32 / 100.0,
+                    };
+                    f.add(24.0, |ui, r| {
+                        ui.p.ring(r.cx(), r.cy(), 11.0, 2.4, val, col, c.track);
+                        ui.p.icon(device_glyph(d.kind), r, 10.5, icon_col);
+                    });
+                    f.gap(6.0);
+                    match d.power {
+                        PowerState::Charging => f.add(14.0, |ui, r| ui.p.icon(g::BOLT, r, 14.0, c.good)),
+                        PowerState::Battery(p) => f.sized(&smooth_core::i18n::percent(p), "", 13.0, 600, col),
+                    }
+                }
             }
         }
         // The week is a line below the number.

@@ -561,6 +561,12 @@ impl App {
                 self.dirty |= topic::NET;
             }
             Act::RefreshWifi => self.after(Tick::Rescan, 0),
+            Act::RefreshWireless => {
+                self.st.wireless.scanning = true;
+                self.dirty |= topic::DEVICES;
+                self.wireless_came(0);
+                let _ = self.to.net.send(net::Cmd::Devices);
+            }
             Act::Airplane(on) => {
                 self.st.net.airplane = Some(on);
                 if on {
@@ -922,12 +928,13 @@ impl App {
         self.close(false);
         self.starts(&id);
         let profile = self.st.profile(&id).cloned();
+        let target = self.st.app_shortcut(&id).filter(|p| std::path::Path::new(p).is_file()).map(str::to_string).unwrap_or_else(|| id.clone());
         util::thread("launch", move || {
             if let Some(p) = profile {
                 let (program, args) = p.start();
                 util::run(&program, &args, admin);
             } else {
-                apps::launch(&id, admin);
+                apps::launch(&target, admin);
             }
         });
     }

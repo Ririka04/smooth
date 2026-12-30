@@ -55,6 +55,7 @@ pub enum Msg {
     /// A key has changed the brightness, or could do no more.
     Brightness(u8),
     Net(os::net::Net),
+    Wireless(os::wireless::Snapshot),
     /// A Bluetooth device has connected or left.
     Device,
     Screens(Vec<os::power::Screen>),
@@ -326,9 +327,7 @@ pub fn apps(link: &Link, folders: bool) {
         // Quick to read, so the bar does not wait for the list of apps to have its pins.
         link.send(Msg::Pins(os::apps::taskbar_pins()));
         let mut v = os::apps::installed();
-        if folders {
-            os::apps::sort_into_folders(&mut v);
-        }
+        os::apps::scan_start_menu(&mut v, folders);
         let games = os::apps::steam();
         fn key(a: &os::apps::App) -> (&str, &str) {
             (&a.id, &a.name)

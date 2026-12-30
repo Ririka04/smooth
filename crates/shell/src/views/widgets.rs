@@ -43,6 +43,11 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) }).min(max)),
+            Island::Devices => {
+                let n = st.wireless.devices.len();
+                let h = if n == 0 { PAD * 2.0 + 38.0 + 118.0 + 28.0 } else { PAD * 2.0 + 38.0 + n as f32 * 56.0 + 28.0 };
+                (312.0, h.min(max))
+            }
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -159,6 +164,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
         Island::Ai => limits(ui, a),
+        Island::Devices => wireless_devices(ui, a),
         Island::Github => github(ui, a),
         Island::ScreenTime => screen(ui, a),
         Island::Wallpaper => {
@@ -426,6 +432,140 @@ fn plans_height(st: &State) -> f32 {
     let now = utc(st);
     let all: Vec<f32> = if st.cfg.ai.grouped { groups(st).iter().map(|g| group_height(g)).collect() } else { plans(st).map(|p| plan_height(p, now)).collect() };
     all.iter().sum::<f32>() + GAP * all.len().saturating_sub(1) as f32
+}
+
+fn wireless_devices(ui: &mut Ui, mut a: Rect) {
+    use smooth_core::bluetooth::DeviceKind;
+    use smooth_core::wireless::{tier, BatteryTier, PowerState, Protocol};
+
+    let (st, c) = (ui.st, ui.c);
+    let devices = &st.wireless.devices;
+
+    // Header: title + count pill on left, rescan button on right
+    let mut head = a.cut_top(30.0);
+    let refresh_rect = head.cut_right(28.0);
+    ui.icon_button(refresh_rect.center(28.0, 28.0), g::REFRESH, tr("Rescan devices"), Act::RefreshWireless);
+    let title_str = tr("Wireless devices");
+    let title_w = ui.p.measure(title_str, 13.0, 600);
+    ui.text(title_str, head.cut_left(title_w + 6.0), 13.0, 600, c.text);
+    let count_str = devices.len().to_string();
+    let count_w = (ui.p.measure(&count_str, 11.0, 600) + 12.0).max(20.0);
+    let pill = rect(head.x + 2.0, head.cy() - 9.0, count_w, 18.0);
+    ui.p.fill(pill, 9.0, c.well);
+    ui.center(&count_str, pill, 11.0, 600, c.dim);
+    a.cut_top(4.0);
+    ui.p.fill(a.cut_top(1.0), 0.0, c.line);
+    a.cut_top(6.0);
+
+    // Footer at bottom
+    let foot = a.cut_bottom(22.0);
+    ui.p.fill(a.cut_bottom(1.0), 0.0, c.line);
+    a.cut_bottom(4.0);
+    let updated_label = match st.wireless.updated_at {
+        Some(ts) => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(ts);
+            let mins = ((now - ts).max(0)) / 60;
+            if mins == 0 {
+                tr("Updated just now").into()
+            } else {
+                tr("{} min ago").replace("{}", &mins.to_string())
+            }
+        }
+        None => tr("Scanning…").into(),
+    };
+    ui.p.fill(rect(foot.x + 2.0, foot.cy() - 3.0, 6.0, 6.0), 3.0, c.good);
+    ui.text(&updated_label, rect(foot.x + 14.0, foot.y, foot.w - 90.0, foot.h), 11.0, 500, c.dim);
+    ui.right("BT · USB 2.4G", foot, 11.0, 500, c.dim);
+
+    // Body
+    if devices.is_empty() {
+        if st.wireless.scanning {
+            ui.empty(a, g::REFRESH, tr("Scanning…"), "");
+        } else {
+            ui.empty(a, g::BLUETOOTH, tr("No wireless devices"), tr("Connect a mouse, keyboard or headset over Bluetooth or USB 2.4G"));
+        }
+        return;
+    }
+
+    for d in devices {
+        if a.h < 52.0 {
+            break;
+        }
+        let row = a.cut_top(52.0);
+        a.cut_top(4.0);
+        let row_spot = ui.spot(row, &d.name, 12.0, Act::None);
+        row_spot.tip = None;
+        let mut inner = row.inset(8.0, 6.0);
+
+        let t = tier(d.power);
+        let pulse = if t == BatteryTier::Low { wireless_low_pulse_alpha(st.wireless.pulse_step) } else { 1.0 };
+        let col = wireless_tier_color(t, &c).alpha(pulse);
+        let icon_col = match t {
+            BatteryTier::Charging => c.good,
+            BatteryTier::Low => col,
+            _ => c.text,
+        };
+        let val = match d.power {
+            PowerState::Charging => 1.0,
+            PowerState::Battery(p) => p as f32 / 100.0,
+        };
+
+        // Left: 34x34 synced ring + device icon
+        let ring_box = inner.cut_left(36.0);
+        ui.p.ring(ring_box.cx(), ring_box.cy(), 14.0, 2.5, val, col, c.track);
+        ui.p.icon(device_glyph(d.kind), ring_box, 14.0, icon_col);
+        inner.cut_left(10.0);
+
+        // Right: bold % or green bolt (no circle, no status text)
+        let right_box = inner.cut_right(46.0);
+        match d.power {
+            PowerState::Charging => {
+                ui.p.icon(g::BOLT, rect(right_box.right() - 20.0, right_box.y, 18.0, right_box.h), 17.0, c.good);
+            }
+            PowerState::Battery(p) => {
+                ui.right(&smooth_core::i18n::percent(p), right_box, 14.5, 700, col);
+            }
+        }
+        inner.cut_right(6.0);
+
+        // Middle: device name + protocol badge + kind label
+        let name_rect = inner.cut_top(20.0);
+        ui.text(&d.name, name_rect, 13.0, 600, c.text);
+
+        let meta_rect = inner;
+        let (proto_label, proto_fg, proto_bg) = match d.protocol {
+            Protocol::Bluetooth => (
+                "Bluetooth",
+                if c.dark { smooth_core::color::rgb(0x60A5FA) } else { smooth_core::color::rgb(0x1D4ED8) },
+                if c.dark { smooth_core::color::rgb(0x60A5FA).alpha(0.16) } else { smooth_core::color::rgb(0xEFF6FF) },
+            ),
+            Protocol::Usb24G => (
+                "USB 2.4G",
+                if c.dark { smooth_core::color::rgb(0xFDBA74) } else { smooth_core::color::rgb(0x7C2D12) },
+                if c.dark { smooth_core::color::rgb(0xFDBA74).alpha(0.16) } else { smooth_core::color::rgb(0xFFEDD5) },
+            ),
+            Protocol::Wired => (
+                "USB",
+                if c.dark { smooth_core::color::rgb(0x4ADE80) } else { smooth_core::color::rgb(0x166534) },
+                if c.dark { smooth_core::color::rgb(0x4ADE80).alpha(0.16) } else { smooth_core::color::rgb(0xE6F4EA) },
+            ),
+        };
+        let badge_w = ui.p.measure(proto_label, 10.0, 600) + 12.0;
+        let badge_rect = rect(meta_rect.x, meta_rect.cy() - 8.0, badge_w, 16.0);
+        ui.p.fill(badge_rect, 8.0, proto_bg);
+        ui.center(proto_label, badge_rect, 10.0, 600, proto_fg);
+
+        let kind_label = match d.kind {
+            DeviceKind::Mouse => tr("Mouse"),
+            DeviceKind::Keyboard => tr("Keyboard"),
+            DeviceKind::Headphones => tr("Headphones"),
+            DeviceKind::Gamepad => tr("Gamepad"),
+            DeviceKind::Speaker => tr("Speaker"),
+            DeviceKind::Phone => tr("Phone"),
+            DeviceKind::Other => tr("Device"),
+        };
+        ui.text(kind_label, rect(badge_rect.right() + 6.0, meta_rect.y, (meta_rect.right() - badge_rect.right() - 6.0).max(0.0), meta_rect.h), 11.0, 500, c.dim);
+    }
 }
 
 fn limits(ui: &mut Ui, mut a: Rect) {

@@ -346,6 +346,7 @@ pub enum Act {
     Session(Session),
     Wifi(bool),
     RefreshWifi,
+    RefreshWireless,
     Bluetooth(bool),
     Airplane(bool),
     Hotspot(bool),
@@ -603,6 +604,20 @@ impl TrayDrag {
     }
 }
 
+#[derive(Default)]
+pub struct WirelessState {
+    pub hid: Vec<smooth_core::wireless::HidReading>,
+    pub wired: Vec<smooth_core::wireless::WiredHit>,
+    pub cache: smooth_core::wireless::WirelessCache,
+    pub devices: Vec<smooth_core::wireless::WirelessDevice>,
+    pub scanning: bool,
+    pub updated_at: Option<i64>,
+    pub any_charging: bool,
+    pub any_sleeping: bool,
+    pub pulse_step: u8,
+    pub sleep_retries: u8,
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -669,6 +684,7 @@ pub struct State {
     pub sound: os::audio::Sound,
     pub mixer: bool,
     pub net: os::net::Net,
+    pub wireless: WirelessState,
     pub battery: Option<os::power::Battery>,
     /// Not 0 while Windows saves energy, see `Ev::Saver`.
     pub saver: u8,
@@ -849,6 +865,10 @@ pub struct NoteRow {
     pub open: bool,
 }
 impl State {
+    pub fn refresh_wireless_devices(&mut self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.wireless.devices = smooth_core::wireless::merge_devices(&self.net.devices, &self.wireless.hid, &self.wireless.wired, &mut self.wireless.cache, &self.cfg.wireless.names, now);
+    }
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
@@ -896,6 +916,7 @@ impl State {
             sound: Default::default(),
             mixer: false,
             net: Default::default(),
+            wireless: Default::default(),
             battery: None,
             saver: 0,
             can_hibernate: false,
@@ -1115,8 +1136,19 @@ impl State {
             }
         }
     }
+    /// The Start Menu `.lnk` shortcut for `id`, if known.
+    pub fn app_shortcut(&self, id: &str) -> Option<&str> {
+        self.apps.iter().find(|a| a.id == id && !a.shortcut.is_empty()).map(|a| a.shortcut.as_str())
+    }
+    fn own_icon_key<'a>(&'a self, id: &'a str) -> &'a str {
+        match self.app_shortcut(id) {
+            Some(shortcut) if !matches!(self.icons.borrow().get(shortcut), Some(None)) => shortcut,
+            _ => id,
+        }
+    }
     /// Dominant accent colour of a loaded icon (cached; waits until the bitmap is loaded).
     pub fn icon_shade(&self, key: &str) -> Option<Color> {
+        let key = self.cfg.bar.icons.get(key).map(String::as_str).filter(|p| !matches!(self.icons.borrow().get(*p), Some(None))).unwrap_or_else(|| self.own_icon_key(key));
         let resolved = self.profile(key).map_or(key, |p| if p.icon.is_empty() { &p.app } else { &p.icon });
         if let Some(cached) = self.icon_shades.borrow().get(resolved) {
             return *cached;
@@ -1128,7 +1160,7 @@ impl State {
     }
     /// The picture for an app: the one chosen for it, or its own as long as that one is not there.
     pub fn app_icon(&self, id: &str) -> Option<Rc<Bitmap>> {
-        self.cfg.bar.icons.get(id).and_then(|p| self.icon(p)).or_else(|| self.icon(id))
+        self.cfg.bar.icons.get(id).and_then(|p| self.icon(p)).or_else(|| self.icon(self.own_icon_key(id)))
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {
@@ -1903,5 +1935,19 @@ pub mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn app_icon_prefers_shortcut_and_falls_back_on_failure() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let id = r"C:\Tools\OpenList\run.cmd";
+        let lnk = r"C:\Users\Me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Internet\OpenList.lnk";
+        st.apps.push(os::apps::App { id: id.into(), name: "OpenList".into(), shortcut: lnk.into(), ..Default::default() });
+        assert!(st.app_icon(id).is_none());
+        assert!(st.wanted.borrow().contains(lnk));
+        assert!(!st.wanted.borrow().contains(id));
+        // If loading the shortcut fails, fall back to the app id.
+        st.icons.borrow_mut().insert(lnk.into(), None);
+        assert!(st.app_icon(id).is_none());
+        assert!(st.wanted.borrow().contains(id));
     }
 }

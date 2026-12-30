@@ -228,6 +228,7 @@ pub enum Island {
     Disk,
     Network,
     Ai,
+    Devices,
     Github,
     ScreenTime,
     Wallpaper,
@@ -247,6 +248,7 @@ impl Island {
         Island::Disk,
         Island::Network,
         Island::Ai,
+        Island::Devices,
         Island::Github,
         Island::ScreenTime,
         Island::Wallpaper,
@@ -340,6 +342,16 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
+    pub wireless: Wireless,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wireless {
+    /// Known wired-charging USB VID:PID rules (Option 1).
+    pub wired: Vec<crate::wireless::WiredRule>,
+    /// Optional display name overrides keyed by "VID:PID" uppercase hex (e.g. "3554:FA09").
+    pub names: BTreeMap<String, String>,
 }
 
 /// Something of Windows another program can stand in for.
@@ -1394,6 +1406,7 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),
+            wireless: section(&t, "wireless"),
         };
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {

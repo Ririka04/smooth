@@ -324,6 +324,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
+        Island::Devices => tr("Wireless devices"),
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
@@ -1474,6 +1475,8 @@ mod tests {
             "feeds.calendars",
             "ai.sources",
             "ai.accounts",
+            "wireless.wired",
+            "wireless.names",
         ];
         let on_pages = reset(Page::About).1;
         let mut all: Vec<&str> = on_pages.iter().chain(&stays).copied().collect();

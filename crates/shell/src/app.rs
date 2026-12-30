@@ -117,6 +117,10 @@ pub enum Tick {
     Night,
     /// Read the batteries of the devices with a ring.
     Devices,
+    /// Poll 2.4 GHz HID / wired USB battery & charging status.
+    Wireless,
+    /// Low-battery pulse animation when <=20% device is visible.
+    WirelessPulse,
     Weather,
     Calendars,
     Github,
@@ -229,6 +233,7 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
+    pub wireless: Option<Sender<os::wireless::Cmd>>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
     /// The same for the numbers on the icons.
@@ -462,6 +467,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net), link.post(|()| Msg::Device)),
+            wireless: None,
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             badges: st.cfg.bar.badges.then(|| badges::start(link.post(Msg::Numbers))),
             keyboard: None,
@@ -1087,6 +1093,24 @@ impl App {
                 self.devices.next = Instant::now() + Duration::from_secs(secs);
                 self.look_at_devices();
             }
+            Tick::Wireless => {
+                if self.wireless_wanted() {
+                    let tx = self.ensure_wireless().clone();
+                    let _ = tx.send(os::wireless::Cmd::Poll { force: false });
+                    self.after(Tick::Wireless, self.wireless_interval_ms());
+                } else {
+                    self.cancel(Tick::Wireless);
+                }
+            }
+            Tick::WirelessPulse => {
+                if self.wireless_pulse_wanted() {
+                    self.st.wireless.pulse_step = self.st.wireless.pulse_step.wrapping_add(1);
+                    self.dirty |= topic::DEVICES;
+                    self.after(Tick::WirelessPulse, 100);
+                } else {
+                    self.cancel(Tick::WirelessPulse);
+                }
+            }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
                     jobs::weather(&self.link, t, self.st.cfg.weather.air);
@@ -1245,7 +1269,12 @@ impl App {
                 self.after(Tick::Display, 400);
             }
             Ev::Display => self.after(Tick::Display, 400),
-            Ev::Plugged => self.after(Tick::Drives, 500),
+            Ev::Plugged => {
+                self.after(Tick::Drives, 500);
+                if self.wireless_wanted() {
+                    self.wireless_came(600);
+                }
+            }
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -1254,6 +1283,9 @@ impl App {
                 }
                 let _ = self.to.net.send(net::Cmd::Refresh);
                 self.device_came(3000);
+                if self.wireless_wanted() {
+                    self.wireless_came(2500);
+                }
                 self.power();
                 self.refresh_power();
             }
@@ -1388,16 +1420,80 @@ impl App {
     }
     /// The rings for batteries hear at once who comes and goes. What is left in them is read now and then, while they are seen.
     fn look_at_devices(&mut self) {
-        let on = self.st.cfg.status.devices && self.visible;
+        let on = (self.st.cfg.status.devices || self.st.cfg.bar.zone(Island::Devices).is_some()) && self.visible;
         if on != self.devices.watched {
             (self.devices.watched, self.devices.next) = (on, Instant::now());
             let _ = self.to.net.send(net::Cmd::WatchDevices(on));
         }
-        if on && self.shows(|i| i == Island::Status) && !self.game {
+        if on && (self.shows(|i| i == Island::Status) || self.shows(|i| i == Island::Devices)) && !self.game {
             self.at(Tick::Devices, self.devices.next);
         } else {
             self.cancel(Tick::Devices);
         }
+        if self.wireless_wanted() && self.visible && !self.game {
+            let started_now = self.to.wireless.is_none();
+            let _ = self.ensure_wireless();
+            if started_now {
+                self.wireless_came(0);
+            } else if !self.waiting(Tick::Wireless) {
+                self.after(Tick::Wireless, self.wireless_interval_ms());
+            }
+        } else {
+            self.cancel(Tick::Wireless);
+        }
+        self.look_at_wireless_pulse();
+    }
+    fn wireless_wanted(&self) -> bool {
+        self.st.cfg.bar.zone(Island::Devices).is_some() || self.panel() == Some(&What::Widget(Island::Devices))
+    }
+    fn wireless_pulse_wanted(&self) -> bool {
+        use smooth_core::wireless::{tier, BatteryTier};
+        self.visible
+            && !self.game
+            && (self.shows(|i| i == Island::Devices) || self.panel() == Some(&What::Widget(Island::Devices)))
+            && self.st.wireless.devices.iter().any(|d| tier(d.power) == BatteryTier::Low)
+    }
+    fn look_at_wireless_pulse(&mut self) {
+        if self.wireless_pulse_wanted() {
+            if !self.waiting(Tick::WirelessPulse) {
+                self.after(Tick::WirelessPulse, 100);
+            }
+        } else {
+            self.cancel(Tick::WirelessPulse);
+        }
+    }
+    fn wireless_interval_ms(&self) -> u64 {
+        if self.st.wireless.any_sleeping {
+            match self.st.wireless.sleep_retries {
+                0 => 2000,
+                1 => 4000,
+                2 => 8000,
+                _ => 30_000,
+            }
+        } else if self.st.wireless.any_charging {
+            10_000
+        } else {
+            30_000
+        }
+    }
+    pub fn wireless_came(&mut self, ms: u64) {
+        let tx = self.ensure_wireless().clone();
+        if ms == 0 {
+            self.st.wireless.scanning = true;
+            let _ = tx.send(os::wireless::Cmd::Poll { force: true });
+            self.after(Tick::Wireless, self.wireless_interval_ms());
+        } else {
+            self.after(Tick::Wireless, ms);
+        }
+    }
+    fn ensure_wireless(&mut self) -> &Sender<os::wireless::Cmd> {
+        if self.to.wireless.is_none() {
+            let tx = os::wireless::start(self.link.post(Msg::Wireless));
+            let bt_names: Vec<_> = self.st.net.devices.iter().map(|d| (d.name.clone(), d.kind)).collect();
+            let _ = tx.send(os::wireless::Cmd::Config { wired_rules: self.st.cfg.wireless.wired.clone(), bt_names });
+            self.to.wireless = Some(tx);
+        }
+        self.to.wireless.as_ref().unwrap()
     }
     /// See what is plugged in, if anybody wants to know.
     fn look_for_drives(&self) {
@@ -1642,8 +1738,33 @@ impl App {
                 }
                 if st.net != n {
                     st.net = n;
-                    self.dirty |= topic::NET;
+                    st.refresh_wireless_devices();
+                    if let Some(tx) = &self.to.wireless {
+                        let bt_names: Vec<_> = self.st.net.devices.iter().map(|d| (d.name.clone(), d.kind)).collect();
+                        let _ = tx.send(os::wireless::Cmd::Config { wired_rules: self.st.cfg.wireless.wired.clone(), bt_names });
+                    }
+                    self.look_at_wireless_pulse();
+                    self.dirty |= topic::NET | topic::DEVICES;
                 }
+            }
+            Msg::Wireless(snap) => {
+                self.st.wireless.hid = snap.hid;
+                self.st.wireless.wired = snap.wired;
+                self.st.wireless.updated_at = Some(snap.updated_at);
+                self.st.wireless.any_charging = snap.any_charging;
+                if snap.any_sleeping {
+                    self.st.wireless.sleep_retries = self.st.wireless.sleep_retries.saturating_add(1);
+                } else {
+                    self.st.wireless.sleep_retries = 0;
+                }
+                self.st.wireless.any_sleeping = snap.any_sleeping;
+                self.st.wireless.scanning = false;
+                self.st.refresh_wireless_devices();
+                self.look_at_wireless_pulse();
+                if self.wireless_wanted() {
+                    self.after(Tick::Wireless, self.wireless_interval_ms());
+                }
+                self.dirty |= topic::DEVICES;
             }
             Msg::Screens(v) => {
                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
@@ -2838,6 +2959,10 @@ impl App {
             What::Weather => self.st.forecast = 0,
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
+            What::Widget(Island::Devices) => {
+                self.wireless_came(0);
+                let _ = self.to.net.send(net::Cmd::Devices);
+            }
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
                 self.screen_time();
@@ -3508,6 +3633,14 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.wireless != now.wireless {
+            self.st.refresh_wireless_devices();
+            if let Some(tx) = &self.to.wireless {
+                let bt_names: Vec<_> = self.st.net.devices.iter().map(|d| (d.name.clone(), d.kind)).collect();
+                let _ = tx.send(os::wireless::Cmd::Config { wired_rules: now.wireless.wired.clone(), bt_names });
+            }
+            self.dirty |= topic::DEVICES;
+        }
         if was.look != now.look || was.general.language != now.general.language || was.bar.round_icons != now.bar.round_icons {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
