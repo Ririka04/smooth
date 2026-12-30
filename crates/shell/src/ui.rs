@@ -248,6 +248,8 @@ pub struct Out {
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
+    /// Long todo items eligible to scroll once on hover: `(todo_index, text_rect, text, style)`.
+    pub hover_marquees: Vec<(usize, Rect, String, TextStyle)>,
     /// A line that changes now and then, as the words of a song do: each gives way to the next.
     pub verse: Option<(Rect, String, TextStyle)>,
     /// What belongs in the middle of the scrolled part.
@@ -267,6 +269,7 @@ impl Out {
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
         self.wave.iter_mut().for_each(|w| flip(&mut w.0));
         self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
+        self.hover_marquees.iter_mut().for_each(|t| flip(&mut t.1));
     }
 }
 
@@ -276,6 +279,8 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    /// Todo item index whose static text is hidden while a hover scroll visual runs.
+    pub hide_todo: Option<usize>,
 }
 
 /// What depends on the screen the view is on.
@@ -298,7 +303,7 @@ pub enum Kind {
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         p.mirror(st.rtl);
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, hide_todo: None }
     }
     /// What the view declared, where it really is on the page. Until then all places count from the side where one begins to
     /// read; whoever paints afterwards means the real ones too.

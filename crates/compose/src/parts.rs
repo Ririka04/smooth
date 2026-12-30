@@ -244,6 +244,50 @@ impl Marquee {
         line.brush().StartAnimation(h!("Offset.X"), &a)?;
         Ok(Marquee { visual, _text: line, _mask: mask })
     }
+
+    /// A line of text too long for its place that scrolls once slowly to its end and stops there.
+    pub fn once(gfx: &Rc<Gfx>, r: Rect, scale: f32, text: &str, style: TextStyle, rtl: bool) -> Result<Marquee> {
+        let c = &gfx.compositor;
+        let soft_px = (8.0 * scale).round();
+        let soft = soft_px / scale;
+        let vis_x = if rtl { r.x } else { r.x - soft_px };
+        let vis_w_px = r.w + soft_px;
+        let (w, vis_w, h) = (r.w / scale, vis_w_px / scale, r.h / scale);
+        let full = gfx.shared.measure(text, style.size, style.weight, None).0.ceil();
+        let line = gfx.layer()?;
+        line.paint(full + soft * 2.0 + 4.0, h, scale, |p| {
+            p.mirror(rtl);
+            p.text(text, rect(soft, 0.0, full + 4.0, h), style);
+        })?;
+        let mask = gfx.layer()?;
+        let f = (soft / vis_w).min(0.49);
+        mask.paint(vis_w, h, scale, |p| {
+            let white = Color::WHITE;
+            p.mirror(rtl);
+            p.fill_gradient(p.area(), 0.0, &[(0.0, white.alpha(0.0)), (f, white), (1.0 - f, white), (1.0, white.alpha(0.0))], true)
+        })?;
+        let b = c.CreateMaskBrush()?;
+        b.SetSource(line.brush())?;
+        b.SetMask(mask.brush())?;
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetSize(v2(vis_w_px, r.h))?;
+        visual.SetOffset(v3(vis_x, r.y))?;
+        visual.SetBrush(&b)?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        let linear = c.CreateLinearEasingFunction()?;
+        let travel_dip = (full - w + soft).max(0.0);
+        let (lead, go) = (0.2f32, (travel_dip / 38.0).max(0.6));
+        let away = -(travel_dip * scale).round();
+        let (from, to) = if rtl { (away, 0.0) } else { (0.0, away) };
+        a.InsertKeyFrame(0.0, from)?;
+        a.InsertKeyFrame(lead / (lead + go), from)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, to, &linear)?;
+        a.SetDuration(span(Duration::from_secs_f32(lead + go)))?;
+        a.SetIterationCount(1)?;
+        a.SetStopBehavior(AnimationStopBehavior::LeaveCurrentValue)?;
+        line.brush().StartAnimation(h!("Offset.X"), &a)?;
+        Ok(Marquee { visual, _text: line, _mask: mask })
+    }
 }
 
 /// A travelling sine wave for the played part of a seek bar. Painted once onto a layer and shifted

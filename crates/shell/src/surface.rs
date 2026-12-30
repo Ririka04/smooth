@@ -114,6 +114,8 @@ struct Body {
     day: Option<Date>,
     /// Read from right to left, so its mark is on the left.
     rtl: bool,
+    what: Option<What>,
+    todo_scroll: Option<(usize, Rect, String, Color, Marquee)>,
     out: Out,
 }
 
@@ -162,10 +164,12 @@ impl Body {
             pushed: None,
             day,
             rtl: cx.st.rtl,
+            what: None,
+            todo_scroll: None,
             out: Out::default(),
         })
     }
-    fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
+    fn paint_strips(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
         let tile = tile(k);
         let last = ((self.total / tile).ceil() as i32 - 1).max(0);
@@ -181,6 +185,7 @@ impl Body {
             }
             keep
         });
+        let hide_todo = self.todo_scroll.as_ref().map(|m| m.0);
         for i in from..=to {
             if self.strips.contains_key(&i) && !again {
                 continue;
@@ -195,6 +200,7 @@ impl Body {
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
                     let mut ui = Ui::new(p, cx.st, cx.ctx);
+                    ui.hide_todo = hide_todo;
                     if self.day.is_some() {
                         views::day(&mut ui);
                     } else {
@@ -210,6 +216,47 @@ impl Body {
                     soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
                 kids.InsertAtBottom(&l.visual)?;
+            }
+        }
+        Ok(())
+    }
+    fn set_todo_scroll(&mut self, cx: &Cx, idx: Option<usize>) -> Result<()> {
+        let target = idx.and_then(|want| self.out.hover_marquees.iter().find(|(i, ..)| *i == want).cloned());
+        let same = match (&self.todo_scroll, &target) {
+            (Some((ai, ar, at, ac, _)), Some((bi, br, bt, bs))) => ai == bi && ar == br && at == bt && *ac == bs.color,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        let kids = self.scroller.Children()?;
+        if let Some((_, _, _, _, old)) = self.todo_scroll.take() {
+            kids.Remove(&old.visual)?;
+        }
+        if let Some((i, r, text, style)) = target {
+            let k = cx.scale;
+            let m = Marquee::once(cx.gfx, px(r, k), k, &text, style, cx.st.rtl && reads_rtl(&text))?;
+            kids.InsertAtTop(&m.visual)?;
+            self.todo_scroll = Some((i, r, text, style.color, m));
+        }
+        if let Some(w) = self.what.clone() {
+            self.paint_strips(cx, &w, true)?;
+        }
+        Ok(())
+    }
+    fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
+        let k = cx.scale;
+        self.what = Some(w.clone());
+        self.paint_strips(cx, w, again)?;
+        let kids = self.scroller.Children()?;
+        if let Some((idx, mr, mtext, mcol, _)) = &self.todo_scroll {
+            let still_same = self.out.hover_marquees.iter().any(|(i, r, t, s)| i == idx && r == mr && t == mtext && s.color == *mcol);
+            if !still_same {
+                if let Some((_, _, _, _, old)) = self.todo_scroll.take() {
+                    let _ = kids.Remove(&old.visual);
+                }
+                self.paint_strips(cx, w, true)?;
             }
         }
         if !self.pins.is_empty() || !self.out.pin_cells.is_empty() && cx.st.pin_drag.is_some() {
@@ -1068,6 +1115,16 @@ impl Page {
         }
         if let Some(b) = self.body.as_ref().filter(|_| !matches!(on, Some(Place::Body(_)))) {
             b.hover.hide_after(time, wait)?;
+        }
+        let todo_idx = match p {
+            Some(Place::Body(idx)) => self.body.as_ref().and_then(|b| b.out.spots.get(idx)).and_then(|s| match s.act {
+                Act::TodoDone(i) | Act::TodoDelete(i) => Some(i),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(b) = self.body.as_mut() {
+            b.set_todo_scroll(cx, todo_idx)?;
         }
         if let Some(b) = self.day.as_ref().filter(|_| !matches!(on, Some(Place::Day(_)))) {
             b.hover.hide_after(time, wait)?;

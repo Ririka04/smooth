@@ -587,7 +587,14 @@ pub fn body(ui: &mut Ui) {
                 }
                 r.cut_left(10.0);
                 ui.icon_button(r.cut_right(30.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::TodoDelete(i));
-                ui.text(&t.text, r, 13.0, 400, if t.done { c.faint } else { c.text });
+                let full = ui.p.measure(&t.text, 13.0, 400);
+                let style = Ui::style(13.0, 400, if t.done { c.faint } else { c.text }, Align::Left);
+                if full > r.w && st.moves() {
+                    ui.out.hover_marquees.push((i, r, t.text.clone(), style));
+                }
+                if ui.hide_todo != Some(i) {
+                    ui.p.text(&t.text, r, style);
+                }
             }
         }
         Tab::Lyrics => {
