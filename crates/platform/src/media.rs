@@ -1,7 +1,7 @@
 //! What is playing, from whichever app plays it.
 use crate::image::{self, Pixels};
 use crate::Post;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -164,7 +164,13 @@ struct News {
 }
 /// Players announce every change several times over, and Windows does it on threads of its own that are still busy with the session
 /// when the first word arrives. So let it finish before asking the same session about it.
-const SETTLE: Duration = Duration::from_millis(40);
+const SETTLE: Duration = Duration::from_millis(15);
+const META_TIMEOUT: Duration = Duration::from_millis(800);
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const META_BACKOFF: Duration = Duration::from_secs(3);
+const CONFIRM_AFTER: Duration = Duration::from_millis(600);
+const ART_RETRY_DELAY: Duration = Duration::from_millis(600);
+const ART_RETRIES: u8 = 2;
 
 /// All the news of a moment, up to the first thing the user wants, which does not wait.
 fn gather(first: Cmd, rx: &Receiver<Cmd>) -> (News, Option<Cmd>) {
@@ -185,8 +191,8 @@ fn gather(first: Cmd, rx: &Receiver<Cmd>) -> (News, Option<Cmd>) {
 }
 
 /// The answer of a player or of Windows. One that hangs must not keep this thread for ever.
-fn answer<T: RuntimeType + 'static>(asked: Result<IAsyncOperation<T>>) -> Result<T> {
-    let (asked, until) = (asked?, Instant::now() + Duration::from_secs(3));
+fn answer_within<T: RuntimeType + 'static>(asked: Result<IAsyncOperation<T>>, timeout: Duration) -> Result<T> {
+    let (asked, until) = (asked?, Instant::now() + timeout);
     while asked.Status()? == AsyncStatus::Started {
         if Instant::now() > until {
             let _ = asked.Cancel();
@@ -195,6 +201,9 @@ fn answer<T: RuntimeType + 'static>(asked: Result<IAsyncOperation<T>>) -> Result
         std::thread::sleep(Duration::from_millis(4));
     }
     asked.GetResults()
+}
+fn answer<T: RuntimeType + 'static>(asked: Result<IAsyncOperation<T>>) -> Result<T> {
+    answer_within(asked, IO_TIMEOUT)
 }
 /// Windows refuses while players come and go. Without another try there would be no music until the next start.
 fn manager() -> Option<Manager> {
@@ -206,7 +215,50 @@ fn manager() -> Option<Manager> {
 
 const TICKS: f64 = 1e7;
 
-fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
+type ArtSig = (usize, u64);
+
+fn art_sig(bytes: &[u8]) -> ArtSig {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (bytes.len(), h)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArtDecision {
+    Decode(ArtSig),
+    Keep,
+    KeepPrev(ArtSig),
+    Clear,
+    Retry,
+}
+
+fn decide_art(read: Option<ArtSig>, current: Option<ArtSig>, prev: Option<ArtSig>, settled: bool) -> ArtDecision {
+    match read {
+        None => {
+            if !settled {
+                ArtDecision::Retry
+            } else if current.is_none() {
+                ArtDecision::Clear
+            } else {
+                ArtDecision::Keep
+            }
+        }
+        Some(sig) if current == Some(sig) => ArtDecision::Keep,
+        Some(sig) if prev == Some(sig) => {
+            if settled {
+                ArtDecision::KeepPrev(sig)
+            } else {
+                ArtDecision::Retry
+            }
+        }
+        Some(sig) => ArtDecision::Decode(sig),
+    }
+}
+
+fn cover_bytes(r: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
     let s = answer(r.OpenReadAsync()).ok()?;
     let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
     // Some players do not know the size beforehand, or hand it over in pieces.
@@ -214,7 +266,7 @@ fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
     loop {
         let (at, n) = (b.len(), answer::<u32>(rd.LoadAsync(1 << 16).and_then(|a| a.cast())).ok()? as usize);
         if n == 0 {
-            return image::decode(&b, 400).ok();
+            return (!b.is_empty()).then_some(b);
         }
         if at + n > 20_000_000 {
             return None;
@@ -222,6 +274,114 @@ fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
         b.resize(at + n, 0);
         rd.ReadBytes(&mut b[at..]).ok()?;
     }
+}
+
+enum InitialThumb {
+    None,
+    Ref(AgileReference<IRandomAccessStreamReference>),
+    Refetch,
+}
+
+struct CoverJob {
+    seq: u64,
+    session: Session,
+    key: (String, String),
+    initial: InitialThumb,
+    current_sig: Option<ArtSig>,
+    prev_sig: Option<ArtSig>,
+}
+
+enum CoverOutcome {
+    Set(Arc<Pixels>, ArtSig),
+    KeepPrev(ArtSig),
+    Clear,
+}
+
+struct CoverDone {
+    seq: u64,
+    outcome: CoverOutcome,
+}
+
+fn spawn_cover_worker(own: Sender<Cmd>, out: Arc<Mutex<Option<CoverDone>>>) -> Sender<CoverJob> {
+    let (tx, rx) = channel::<CoverJob>();
+    crate::util::thread("media-cover", move || {
+        let mut pending: Option<CoverJob> = None;
+        loop {
+            let mut job = match pending.take() {
+                Some(j) => j,
+                None => match rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                },
+            };
+            while let Ok(newer) = rx.try_recv() {
+                job = newer;
+            }
+            let mut initial = std::mem::replace(&mut job.initial, InitialThumb::None);
+            for attempt in 0..=ART_RETRIES {
+                if let Ok(newer) = rx.try_recv() {
+                    pending = Some(newer);
+                    break;
+                }
+                let thumb = match (attempt, std::mem::replace(&mut initial, InitialThumb::None)) {
+                    (0, InitialThumb::None) => None,
+                    (0, InitialThumb::Ref(r)) => r.resolve().ok(),
+                    _ => match answer(job.session.TryGetMediaPropertiesAsync()) {
+                        Ok(p) => {
+                            let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+                            let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+                            if (title, artist) != job.key {
+                                break;
+                            }
+                            p.Thumbnail().ok()
+                        }
+                        Err(_) => None,
+                    },
+                };
+                let raw = thumb.as_ref().and_then(cover_bytes);
+                let settled = attempt >= ART_RETRIES;
+                match decide_art(raw.as_deref().map(art_sig), job.current_sig, job.prev_sig, settled) {
+                    ArtDecision::Keep => break,
+                    ArtDecision::KeepPrev(sig) => {
+                        *out.lock().unwrap() = Some(CoverDone { seq: job.seq, outcome: CoverOutcome::KeepPrev(sig) });
+                        let _ = own.send(Cmd::Changed);
+                        break;
+                    }
+                    ArtDecision::Clear => {
+                        *out.lock().unwrap() = Some(CoverDone { seq: job.seq, outcome: CoverOutcome::Clear });
+                        let _ = own.send(Cmd::Changed);
+                        break;
+                    }
+                    ArtDecision::Decode(sig) => {
+                        if let Some(px) = raw.as_deref().and_then(|b| image::decode(b, 400).ok()) {
+                            *out.lock().unwrap() = Some(CoverDone { seq: job.seq, outcome: CoverOutcome::Set(Arc::new(px), sig) });
+                            let _ = own.send(Cmd::Changed);
+                            break;
+                        }
+                        if settled {
+                            if job.current_sig.is_none() {
+                                *out.lock().unwrap() = Some(CoverDone { seq: job.seq, outcome: CoverOutcome::Clear });
+                                let _ = own.send(Cmd::Changed);
+                            }
+                            break;
+                        }
+                    }
+                    ArtDecision::Retry => {}
+                }
+                if !settled {
+                    match rx.recv_timeout(ART_RETRY_DELAY) {
+                        Ok(newer) => {
+                            pending = Some(newer);
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        }
+    });
+    tx
 }
 
 static QUIET: Mutex<Vec<String>> = Mutex::new(vec![]);
@@ -281,28 +441,76 @@ fn place<T: PartialEq>(all: &[T], one: &T, app: &str, name: impl Fn(&T) -> Strin
     })
 }
 
+fn same_watch<T: PartialEq>(all: &[T], watched: &T, chosen: &T, watched_app: &str, chosen_app: &str, news_sessions: bool, turn: bool, name: impl Fn(&T) -> String) -> bool {
+    if watched == chosen {
+        return true;
+    }
+    if !news_sessions && !turn && chosen_app == watched_app {
+        return true;
+    }
+    !turn && all.iter().any(|s| s == watched) && place(all, watched, watched_app, &name).is_some_and(|i| place(all, chosen, chosen_app, &name) == Some(i))
+}
+
+fn timeline_suggests_new_song(prev: Option<&Track>, position: f64, duration: f64) -> bool {
+    let Some(prev) = prev else { return true };
+    if (prev.duration - duration).abs() > 1.0 {
+        return true;
+    }
+    prev.now() > 3.0 && position < 2.0
+}
+
+fn timeline_pos_dur(t: &GlobalSystemMediaTransportControlsSessionTimelineProperties, playing: bool) -> Result<(f64, f64)> {
+    let start = t.StartTime()?.Duration as f64 / TICKS;
+    let end = (t.EndTime()?.Duration as f64 / TICKS - start).max(0.0);
+    // The position is as old as its timestamp says.
+    let stamp = t.LastUpdatedTime()?.UniversalTime as f64 / TICKS - 11_644_473_600.0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
+    let pos = ((t.Position()?.Duration as f64 / TICKS - start) + age).max(0.0);
+    Ok((pos, end))
+}
+
+fn toggle_session(s: &Session) -> Result<()> {
+    let info = s.GetPlaybackInfo()?;
+    let c = info.Controls()?;
+    if c.IsPlayPauseToggleEnabled()? {
+        s.TryTogglePlayPauseAsync().map(|_| ())
+    } else if info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
+        if c.IsPauseEnabled()? {
+            s.TryPauseAsync().map(|_| ())
+        } else {
+            Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+        }
+    } else if c.IsPlayEnabled()? {
+        s.TryPlayAsync().map(|_| ())
+    } else {
+        Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+    }
+}
+
+fn seek_session(s: &Session, seconds: f64) -> Result<()> {
+    let start = s.GetTimelineProperties().and_then(|tl| tl.StartTime()).map(|d| d.Duration).unwrap_or(0);
+    s.TryChangePlaybackPositionAsync(start + (seconds.max(0.0) * TICKS) as i64).map(|_| ())
+}
+
 fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), all: &[Session]) -> Result<Track> {
     let i = s.GetPlaybackInfo()?;
     let c = i.Controls()?;
     let t = s.GetTimelineProperties()?;
     let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let end = t.EndTime()?.Duration as f64 / TICKS - t.StartTime()?.Duration as f64 / TICKS;
-    // The position is as old as its timestamp says.
-    let stamp = t.LastUpdatedTime()?.UniversalTime as f64 / TICKS - 11_644_473_600.0;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
+    let (position, duration) = timeline_pos_dur(&t, playing)?;
     Ok(Track {
         app: name(s),
         title: song.0.clone(),
         artist: song.1.clone(),
         cover: song.2.clone(),
         playing,
-        position: (t.Position()?.Duration as f64 / TICKS + age).max(0.0),
-        duration: end.max(0.0),
+        position,
+        duration,
         at: Instant::now(),
         can_next: c.IsNextEnabled()?,
         can_prev: c.IsPreviousEnabled()?,
-        can_seek: c.IsPlaybackPositionEnabled()? && end > 0.0,
+        can_seek: c.IsPlaybackPositionEnabled()? && duration > 0.0,
         source: place(all, s, &name(s), name),
         sources: all.len(),
     })
@@ -323,11 +531,21 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             let _ = send.send(Cmd::Sessions);
             Ok(())
         }));
+        let cover_done: Arc<Mutex<Option<CoverDone>>> = Arc::new(Mutex::new(None));
+        let cover_tx = spawn_cover_worker(own.clone(), cover_done.clone());
         let mut watch: Option<Watch> = None;
         let mut picked: Option<(Session, String)> = None;
         let mut song = (String::new(), String::new(), None);
-        // Has a missing cover been asked for a second time?
-        let mut again = false;
+        let mut cover_seq: u64 = 0;
+        let mut song_art_sig: Option<ArtSig> = None;
+        let mut prev_art_sig: Option<ArtSig> = None;
+        let mut art_settled = false;
+        let mut art_pending = false;
+        let mut meta_backoff_until: Option<Instant> = None;
+        let mut confirm_at: Option<Instant> = None;
+        let mut pending_toggle = false;
+        let mut force_post = false;
+        let mut confirm_due = false;
         let mut last: Option<Track> = None;
         let (mut news, mut wish) = (News { sessions: true, ..Default::default() }, None);
         let mut transports = Vec::new();
@@ -335,6 +553,28 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut sequence = 0;
         let mut all: Vec<Session> = vec![];
         loop {
+            if let Some(done) = cover_done.lock().unwrap().take() {
+                if done.seq == cover_seq {
+                    art_pending = false;
+                    art_settled = true;
+                    match done.outcome {
+                        CoverOutcome::Set(px, sig) => {
+                            song.2 = Some(px);
+                            song_art_sig = Some(sig);
+                            prev_art_sig = None;
+                        }
+                        CoverOutcome::KeepPrev(sig) => {
+                            song_art_sig = Some(sig);
+                            prev_art_sig = None;
+                        }
+                        CoverOutcome::Clear => {
+                            song.2 = None;
+                            song_art_sig = None;
+                            prev_art_sig = None;
+                        }
+                    }
+                }
+            }
             if news.sessions {
                 all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
                 // Windows also says so when only the current player changes: a session that is still there keeps its key
@@ -378,40 +618,103 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     let id = name(&current);
                     let app = follow(&id, &before, &players, &quiet);
                     if app == id {
-                        Some(current)
+                        Some(place(&all, &current, &id, name).map(|i| all[i].clone()).unwrap_or(current))
                     } else {
                         of(app)
                     }
                 });
                 // Without news of sessions they are the ones they were, whatever object Windows hands out for them.
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c || !news.sessions && !turn && name(c) == before);
+                let same = matches!(
+                    (&watch, &chosen),
+                    (Some(w), Some(c)) if same_watch(&all, &w.session, c, &before, &name(c), news.sessions, turn, name)
+                );
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
-                    news.song = true;
+                    cover_seq = cover_seq.wrapping_add(1);
+                    meta_backoff_until = None;
+                    confirm_at = None;
+                    pending_toggle = false;
+                    art_pending = false;
+                    art_settled = false;
+                    if watch.is_some() {
+                        prev_art_sig = song_art_sig.or(prev_art_sig);
+                        song_art_sig = None;
+                        news.song = true;
+                    } else {
+                        song = Default::default();
+                        song_art_sig = None;
+                        prev_art_sig = None;
+                    }
                 }
             }
             if let Some(w) = &watch {
                 let s = &w.session;
-                let _ = match wish {
-                    Some(Cmd::Toggle) => s.TryTogglePlayPauseAsync().map(|_| ()),
-                    Some(Cmd::Next) => s.TrySkipNextAsync().map(|_| ()),
-                    Some(Cmd::Prev) => s.TrySkipPreviousAsync().map(|_| ()),
-                    Some(Cmd::Seek(t)) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
-                    _ => Ok(()),
-                };
-                if !(news.song || again || song.0.is_empty()) && song.2.is_none() {
-                    (news.song, again) = (true, true);
+                match wish {
+                    Some(Cmd::Toggle) => {
+                        if toggle_session(s).is_ok() {
+                            confirm_at = Some(Instant::now() + CONFIRM_AFTER);
+                            pending_toggle = true;
+                        } else {
+                            confirm_at = None;
+                            pending_toggle = false;
+                            force_post = true;
+                        }
+                    }
+                    Some(Cmd::Next) => {
+                        let _ = s.TrySkipNextAsync();
+                        confirm_at = Some(Instant::now() + CONFIRM_AFTER);
+                    }
+                    Some(Cmd::Prev) => {
+                        let _ = s.TrySkipPreviousAsync();
+                        confirm_at = Some(Instant::now() + CONFIRM_AFTER);
+                    }
+                    Some(Cmd::Seek(t)) => {
+                        let _ = seek_session(s, t);
+                        confirm_at = Some(Instant::now() + CONFIRM_AFTER);
+                    }
+                    _ => {}
                 }
-                if news.song {
-                    if let Ok(p) = answer(s.TryGetMediaPropertiesAsync()) {
-                        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-                        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            again &= song.0 == title && song.1 == artist;
-                            song = (title, artist, new.map(Arc::new));
+                let timeline_new = s
+                    .GetPlaybackInfo()
+                    .and_then(|i| i.PlaybackStatus())
+                    .ok()
+                    .and_then(|st| {
+                        let playing = st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                        let (pos, dur) = timeline_pos_dur(&s.GetTimelineProperties().ok()?, playing).ok()?;
+                        Some(timeline_suggests_new_song(last.as_ref(), pos, dur))
+                    })
+                    .unwrap_or(false);
+                let backed_off = meta_backoff_until.is_some_and(|until| Instant::now() < until);
+                let want_meta = news.song || (!backed_off && (news.players || confirm_due || song.0.is_empty() || timeline_new));
+                if want_meta {
+                    match answer_within(s.TryGetMediaPropertiesAsync(), META_TIMEOUT) {
+                        Ok(p) => {
+                            meta_backoff_until = None;
+                            let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
+                            let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
+                            let track_changed = song.0 != title || song.1 != artist;
+                            if track_changed {
+                                prev_art_sig = song_art_sig.or(prev_art_sig);
+                                song_art_sig = None;
+                                art_settled = false;
+                                song.0 = title;
+                                song.1 = artist;
+                            }
+                            if !song.0.is_empty() && (track_changed || news.song || (!art_settled && !art_pending)) {
+                                cover_seq = cover_seq.wrapping_add(1);
+                                if !art_settled {
+                                    art_pending = true;
+                                }
+                                let initial = match p.Thumbnail() {
+                                    Ok(t) => AgileReference::new(&t).map_or(InitialThumb::Refetch, InitialThumb::Ref),
+                                    Err(_) => InitialThumb::None,
+                                };
+                                let _ =
+                                    cover_tx.send(CoverJob { seq: cover_seq, session: s.clone(), key: (song.0.clone(), song.1.clone()), initial, current_sig: song_art_sig, prev_sig: prev_art_sig });
+                            }
+                        }
+                        Err(_) => {
+                            meta_backoff_until = Some(Instant::now() + META_BACKOFF);
                         }
                     }
                 }
@@ -419,13 +722,34 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                 song = Default::default();
             }
             let now = watch.as_ref().and_then(|w| read(&w.session, &song, &all).ok()).filter(|t| !t.title.is_empty());
-            if now != last {
+            let changed = now != last;
+            if changed {
+                confirm_at = None;
+                pending_toggle = false;
+            } else if confirm_due && pending_toggle {
+                force_post = true;
+                pending_toggle = false;
+            }
+            if changed || force_post {
                 last = now.clone();
                 post(now);
             }
-            (news, wish) = match rx.recv() {
-                Ok(c) => gather(c, &rx),
-                Err(_) => break,
+            force_post = false;
+            confirm_due = false;
+            (news, wish) = match confirm_at {
+                Some(deadline) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(c) => gather(c, &rx),
+                    Err(RecvTimeoutError::Timeout) => {
+                        confirm_at = None;
+                        confirm_due = true;
+                        (News::default(), None)
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() {
+                    Ok(c) => gather(c, &rx),
+                    Err(_) => break,
+                },
             };
         }
     });
@@ -465,5 +789,50 @@ mod tests {
         [Cmd::Toggle, Cmd::Changed].iter().for_each(|c| tx.send(*c).unwrap());
         assert_eq!(gather(Cmd::Sessions, &rx), (News { sessions: true, ..Default::default() }, Some(Cmd::Toggle)));
         assert_eq!(rx.try_recv(), Ok(Cmd::Changed), "what came later is still there");
+    }
+    #[test]
+    fn art_decision_avoids_stale_flash_and_duplicate_decode() {
+        let a = art_sig(b"cover-a");
+        let b = art_sig(b"cover-b");
+        assert_eq!(decide_art(Some(a), Some(a), None, false), ArtDecision::Keep);
+        assert_eq!(decide_art(Some(a), None, Some(a), false), ArtDecision::Retry);
+        assert_eq!(decide_art(Some(a), None, Some(a), true), ArtDecision::KeepPrev(a));
+        assert_eq!(decide_art(Some(b), None, Some(a), false), ArtDecision::Decode(b));
+        assert_eq!(decide_art(None, None, Some(a), false), ArtDecision::Retry);
+        assert_eq!(decide_art(None, None, Some(a), true), ArtDecision::Clear);
+        assert_eq!(decide_art(None, Some(a), None, true), ArtDecision::Keep);
+    }
+    #[test]
+    fn watch_stays_only_when_session_is_still_live() {
+        let name = |s: &(i32, &str)| s.1.to_string();
+        let all = [(1, "ytm"), (2, "browser")];
+        // Different proxy for the same live unique session stays watched.
+        assert!(same_watch(&all, &(1, "ytm"), &(9, "ytm"), "ytm", "ytm", true, false, name));
+        // If the old session disappeared from `all`, we must re-subscribe to the replacement.
+        assert!(!same_watch(&all, &(7, "ytm"), &(1, "ytm"), "ytm", "ytm", true, false, name));
+        // Explicit player switch always updates.
+        assert!(!same_watch(&all, &(1, "ytm"), &(9, "ytm"), "ytm", "ytm", true, true, name));
+    }
+    #[test]
+    fn timeline_change_flags_new_song_without_false_positives() {
+        let track = Track {
+            app: "ytm".into(),
+            title: "One".into(),
+            artist: "Band".into(),
+            cover: None,
+            playing: true,
+            position: 45.0,
+            duration: 200.0,
+            at: Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            source: Some(0),
+            sources: 1,
+        };
+        assert!(!timeline_suggests_new_song(Some(&track), 46.0, 200.0));
+        assert!(timeline_suggests_new_song(Some(&track), 0.2, 200.0));
+        assert!(timeline_suggests_new_song(Some(&track), 46.0, 180.0));
+        assert!(timeline_suggests_new_song(None, 0.0, 200.0));
     }
 }
