@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.4
+
+### Fixed
+
+- Start Menu apps backed by `.lnk` shortcuts (including `.bat`/`.cmd`/`.vbs`/`.ps1` scripts) now load their custom icons and launch through the `.lnk` shortcut across all Start Menu modes (including Bento).
+
 ## 0.7.3
 
 ### Fixed

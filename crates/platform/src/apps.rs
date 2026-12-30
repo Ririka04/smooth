@@ -33,6 +33,8 @@ pub struct App {
     pub place: String,
     /// The folder it is in, in the Start menu of Windows. Only found out when asked for.
     pub folder: String,
+    /// Path to the Start Menu `.lnk` shortcut, if found (preserves custom icons and launch options).
+    pub shortcut: String,
     pub remove: Remove,
 }
 
@@ -115,34 +117,70 @@ fn new_ones(known: &[(App, bool)], found: Vec<(App, bool)>) -> Vec<(App, bool)> 
     out
 }
 
-/// Fill in the folders of the Start menu. The app list of Windows does not tell them, only the shortcuts it is made of.
-pub fn sort_into_folders(apps: &mut [App]) {
+/// Fill in Start Menu `.lnk` shortcut paths (always) and Start Menu folders (when `folders` is true).
+pub fn scan_start_menu(apps: &mut [App], folders: bool) {
     // As Windows shows it, which can be in another language than on the disk.
     let shown = |p: &Path| item(&p.to_string_lossy()).and_then(|i| unsafe { i.GetDisplayName(SIGDN_NORMALDISPLAY) }).map(take).ok();
-    fn walk(at: &Path, folder: Option<&str>, depth: u32, shown: &dyn Fn(&Path) -> Option<String>, skip: &[PathBuf], out: &mut Vec<(String, Option<String>)>) {
+    #[allow(clippy::type_complexity)]
+    fn walk(
+        at: &Path,
+        folder: Option<&str>,
+        depth: u32,
+        shown: &dyn Fn(&Path) -> Option<String>,
+        skip: &[PathBuf],
+        out: &mut Vec<(String, Option<String>)>,
+        shortcuts: &mut std::collections::HashMap<String, String>,
+        want_folders: bool,
+    ) {
         for f in std::fs::read_dir(at).into_iter().flatten().flatten() {
             let p = f.path();
             if f.file_type().is_ok_and(|t| t.is_dir()) {
                 if depth < 5 && !skip.contains(&p) {
                     // Windows shows one level: what is in a folder of a folder is in the first one.
-                    let name = folder.map(str::to_string).or_else(|| shown(&p));
-                    walk(&p, name.as_deref(), depth + 1, shown, skip, out);
+                    let name = if want_folders { folder.map(str::to_string).or_else(|| shown(&p)) } else { None };
+                    walk(&p, name.as_deref(), depth + 1, shown, skip, out, shortcuts, want_folders);
                 }
             } else if p.extension().is_some_and(|e| ["lnk", "url", "appref-ms"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
-                out.extend(shown(&p).map(|n| (n, folder.map(str::to_string))));
+                let is_lnk = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+                if let Some(n) = shown(&p) {
+                    if is_lnk {
+                        shortcuts.insert(n.to_lowercase(), p.to_string_lossy().into_owned());
+                    }
+                    if want_folders {
+                        out.push((n, folder.map(str::to_string)));
+                    }
+                }
             }
         }
     }
     // What starts with Windows is not in its list.
     let skip: Vec<PathBuf> = [&FOLDERID_Startup, &FOLDERID_CommonStartup].into_iter().filter_map(known_dir).collect();
     let mut out = vec![];
+    let mut shortcuts = std::collections::HashMap::new();
+    // CommonPrograms first, then user Programs so user shortcuts take precedence.
     for root in [&FOLDERID_CommonPrograms, &FOLDERID_Programs].into_iter().filter_map(known_dir) {
-        walk(&root, None, 0, &shown, &skip, &mut out);
+        walk(&root, None, 0, &shown, &skip, &mut out, &mut shortcuts, folders);
     }
-    let homes = smooth_core::applist::homes(out);
-    for a in apps.iter_mut().filter(|a| !a.id.contains('!')) {
-        a.folder = homes.get(&a.name.to_lowercase()).cloned().unwrap_or_default();
+    apply_start_shortcuts(apps, &shortcuts);
+    if folders {
+        let homes = smooth_core::applist::homes(out);
+        for a in apps.iter_mut().filter(|a| !a.id.contains('!')) {
+            a.folder = homes.get(&a.name.to_lowercase()).cloned().unwrap_or_default();
+        }
     }
+}
+
+fn apply_start_shortcuts(apps: &mut [App], shortcuts: &std::collections::HashMap<String, String>) {
+    for a in apps.iter_mut().filter(|a| !a.id.contains('!') && !a.id.starts_with("steam:")) {
+        if let Some(lnk) = shortcuts.get(&a.name.to_lowercase()) {
+            a.shortcut = lnk.clone();
+        }
+    }
+}
+
+/// Fill in the folders of the Start menu. The app list of Windows does not tell them, only the shortcuts it is made of.
+pub fn sort_into_folders(apps: &mut [App]) {
+    scan_start_menu(apps, true);
 }
 
 /// Everything in the Start menu's app list, and the programs on the desktop.
@@ -1168,5 +1206,22 @@ mod tests {
         let ages2 = std::collections::HashMap::from([("Editor", 5u64), ("Game", 2)]);
         let since2 = |a: &App| ages2.get(a.name.as_str()).map(|d| now - day * *d as u32);
         assert_eq!(newest(&apps, since2, now, now - day * 5), ["game"]);
+    }
+    #[test]
+    fn start_shortcuts_attach_to_desktop_and_script_apps_only() {
+        let mut apps = vec![
+            App { id: r"C:\Tools\GoodbyeDPI\start.cmd".into(), name: "GoodbyeDPI".into(), ..Default::default() },
+            App { id: "Microsoft.Store!App".into(), name: "Store".into(), ..Default::default() },
+            App { id: "steam:12345".into(), name: "Game".into(), ..Default::default() },
+        ];
+        let shortcuts = std::collections::HashMap::from([
+            ("goodbyedpi".into(), r"C:\Users\Me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Internet\GoodbyeDPI.lnk".into()),
+            ("store".into(), r"C:\Users\Me\Store.lnk".into()),
+            ("game".into(), r"C:\Users\Me\Game.lnk".into()),
+        ]);
+        apply_start_shortcuts(&mut apps, &shortcuts);
+        assert_eq!(apps[0].shortcut, r"C:\Users\Me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Internet\GoodbyeDPI.lnk");
+        assert!(apps[1].shortcut.is_empty());
+        assert!(apps[2].shortcut.is_empty());
     }
 }
