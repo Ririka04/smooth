@@ -187,7 +187,7 @@ pub mod fuhlen {
         if raw == 0 {
             Some(ReadingState::Sleeping)
         } else {
-            let pct = ((raw as u32 * 60) / 51).clamp(1, 100) as u8;
+            let pct = raw.clamp(1, 100);
             Some(ReadingState::Level(pct))
         }
     }
@@ -610,14 +610,22 @@ mod tests {
         assert_eq!(&q[0..5], &[0x00, 0x0A, 0xAA, 0xFF, 0xDD]);
         assert_eq!(q[32], 0x6F);
 
-        // Win32 33-byte RX with raw=83 -> 97%
+        // Win32 33-byte RX with raw=83 -> 83% (direct percentage, matches BLE)
         let mut rx33 = [0u8; 33];
         rx33[1..6].copy_from_slice(&[0x0A, 0xAA, 0xFF, 0xDD, 0x53]);
-        assert_eq!(fuhlen::parse_reply(&rx33), Some(ReadingState::Level(97)));
+        assert_eq!(fuhlen::parse_reply(&rx33), Some(ReadingState::Level(83)));
 
-        // hidapi 32-byte RX (Report ID stripped) with raw=85 -> 100%
+        // Live hardware vector: raw=0x57 (87) -> 87%
+        rx33[5] = 0x57;
+        assert_eq!(fuhlen::parse_reply(&rx33), Some(ReadingState::Level(87)));
+
+        // hidapi 32-byte RX (Report ID stripped) with raw=100 -> 100%
         let mut rx32 = [0u8; 32];
-        rx32[0..5].copy_from_slice(&[0x0A, 0xAA, 0xFF, 0xDD, 85]);
+        rx32[0..5].copy_from_slice(&[0x0A, 0xAA, 0xFF, 0xDD, 100]);
+        assert_eq!(fuhlen::parse_reply(&rx32), Some(ReadingState::Level(100)));
+
+        // >100 clamped to 100%
+        rx32[4] = 105;
         assert_eq!(fuhlen::parse_reply(&rx32), Some(ReadingState::Level(100)));
 
         // raw=0 -> Sleeping
