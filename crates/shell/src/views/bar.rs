@@ -492,10 +492,6 @@ pub fn wireless_tier_color(tier: smooth_core::wireless::BatteryTier, c: &Palette
     }
 }
 
-pub fn wireless_low_pulse_alpha(step: u8) -> f32 {
-    0.45 + 0.55 * (0.5 + 0.5 * (step as f32 * 0.28).sin())
-}
-
 pub fn device_glyph(k: DeviceKind) -> char {
     match k {
         DeviceKind::Other => g::BLUETOOTH,
@@ -999,8 +995,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                         f.gap(4.0);
                     }
                     let t = tier(d.power);
-                    let pulse = if t == BatteryTier::Low { wireless_low_pulse_alpha(st.wireless.pulse_step) } else { 1.0 };
-                    let col = wireless_tier_color(t, &c).alpha(pulse);
+                    let col = wireless_tier_color(t, &c);
                     let icon_col = match t {
                         BatteryTier::Charging => c.good,
                         BatteryTier::Low => col,
@@ -1028,8 +1023,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                         f.gap(6.0);
                     }
                     let t = tier(d.power);
-                    let pulse = if t == BatteryTier::Low { wireless_low_pulse_alpha(st.wireless.pulse_step) } else { 1.0 };
-                    let col = wireless_tier_color(t, &c).alpha(pulse);
+                    let col = wireless_tier_color(t, &c);
                     let icon_col = match t {
                         BatteryTier::Charging => c.good,
                         BatteryTier::Low => col,

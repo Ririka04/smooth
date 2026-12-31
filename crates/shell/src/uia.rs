@@ -15,8 +15,9 @@ use smooth_core::config::Island;
 use smooth_core::Rect;
 use smooth_platform::util::{hwnd, id as handle};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::SAFEARRAY;
@@ -64,10 +65,20 @@ impl Snap {
     }
 }
 
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
+    static WINDOWS: RefCell<HashSet<isize>> = RefCell::default();
     static SNAPS: RefCell<HashMap<isize, Rc<Snap>>> = RefCell::default();
     /// What was chosen in a list last time, so that a change is said once.
     static CHOSEN: RefCell<String> = RefCell::default();
+}
+
+/// Register an overlay input window so `WM_GETOBJECT` wakes UIA snapshot publishing on first probe.
+pub fn register(win: isize) {
+    WINDOWS.with_borrow_mut(|w| {
+        w.insert(win);
+    });
 }
 fn snap(win: isize) -> Rc<Snap> {
     SNAPS.with_borrow(|s| s.get(&win).cloned().unwrap_or_default())
@@ -117,8 +128,14 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
     Some((slot, place))
 }
 
-/// Copy what is shown now.
+/// Copy what is shown now. Skipped entirely when no UIA client has ever attached.
 pub fn publish(a: &App) {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        if !listening() {
+            return;
+        }
+        ACTIVE.store(true, Ordering::Relaxed);
+    }
     let all = a.screens.iter().map(|s| {
         let mut out = Snap { origin: (s.m.x, s.m.y), ..Default::default() };
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note].into_iter().chain(s.start.iter().map(|b| Slot::Start(b.0))).chain(s.bar.iter().map(|b| Slot::Bar(b.0)));
@@ -200,6 +217,9 @@ pub fn focused(a: &App) {
 }
 /// The window is about to go.
 pub fn forget(win: isize) {
+    WINDOWS.with_borrow_mut(|w| {
+        w.remove(&win);
+    });
     if SNAPS.with_borrow_mut(|s| s.remove(&win)).is_some() {
         unsafe {
             UiaReturnRawElementProvider(hwnd(win), WPARAM(0), LPARAM(0), None);
@@ -209,8 +229,13 @@ pub fn forget(win: isize) {
 
 pub fn answer(h: HWND, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     let win = handle(h);
-    if l.0 as i32 != UiaRootObjectId || !SNAPS.with_borrow(|s| s.contains_key(&win)) {
+    let known = WINDOWS.with_borrow(|ws| ws.contains(&win)) || SNAPS.with_borrow(|s| s.contains_key(&win));
+    if l.0 as i32 != UiaRootObjectId || !known {
         return None;
+    }
+    if !ACTIVE.swap(true, Ordering::Relaxed) {
+        win::push(Ev::UiaWake);
+        win::nudge(win);
     }
     let root: IRawElementProviderSimple = Root { win }.into();
     Some(unsafe { UiaReturnRawElementProvider(h, w, l, &root) })

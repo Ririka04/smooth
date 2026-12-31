@@ -3,7 +3,7 @@ use smooth_core::color::{rgb, Contrast};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::*;
@@ -200,13 +200,32 @@ pub fn short_path(p: &std::path::Path) -> String {
     }
 }
 
+static REGION_CACHE: AtomicU8 = AtomicU8::new(0);
+
+/// Clear cached region number format flags after `WM_SETTINGCHANGE`.
+pub fn invalidate_region_cache() {
+    REGION_CACHE.store(0, Ordering::Relaxed);
+}
+
+fn region_flags() -> u8 {
+    let cached = REGION_CACHE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let comma = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sDecimal").is_some_and(|d| d == ",");
+    let points = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sThousand").is_some_and(|d| d == ".");
+    let flags = 1 | (comma as u8) << 1 | (points as u8) << 2;
+    REGION_CACHE.store(flags, Ordering::Relaxed);
+    flags
+}
+
 /// Whether decimals are written with a comma, as the region settings of Windows have it.
 pub fn decimal_comma() -> bool {
-    reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sDecimal").is_some_and(|d| d == ",")
+    region_flags() & 2 != 0
 }
 /// Whether points part the thousands of a number there.
 pub fn thousand_points() -> bool {
-    reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sThousand").is_some_and(|d| d == ".")
+    region_flags() & 4 != 0
 }
 
 /// What the region settings of Windows say about something, with the changes the user made to them.
@@ -437,9 +456,13 @@ pub fn edit(path: &str) -> bool {
 /// The full path of a program that comes with Windows. By its name alone Windows would look next to our own file first,
 /// and that may still be in the folder for downloads.
 pub fn system(name: &str) -> String {
-    let mut b = [0u16; 260];
-    unsafe { GetSystemDirectoryW(Some(&mut b)) };
-    format!("{}\\{name}", text(&b))
+    static DIR: OnceLock<String> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let mut b = [0u16; 260];
+        unsafe { GetSystemDirectoryW(Some(&mut b)) };
+        text(&b)
+    });
+    format!("{dir}\\{name}")
 }
 /// Explorer is the one that lies elsewhere.
 pub fn explorer() -> String {

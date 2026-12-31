@@ -162,15 +162,26 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&pair(name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     let other = search::other_layout(q);
+    let q_prep = search::Query::prepare(q);
+    let other_prep = other.as_deref().map(search::Query::prepare);
     // Typed in the other layout by mistake. What was typed right comes first.
-    let mistaken = |name: &str| other.as_deref().filter(|o| o.is_ascii() || !name.is_ascii()).and_then(|o| search::score_exact(o, name)).map(|s| s - 90);
-    let score = |name: &str| search::score(q, name).max(mistaken(name));
+    let mistaken = |name: &str| other_prep.as_ref().filter(|_| other.as_deref().is_some_and(|o| o.is_ascii() || !name.is_ascii())).and_then(|o| o.score_str(name, false)).map(|s| s - 90);
+    let score = |name: &str| q_prep.score_str(name, true).max(mistaken(name));
+    let task_ids: std::collections::HashSet<&str> = st.tasks.iter().map(|t| t.id.as_str()).collect();
     let habits = st.habits.lifts(q);
     let habit = |what: &str| habits.get(what).copied().unwrap_or(0);
-    for a in &st.apps {
-        if let Some(s) = score(&a.name).max(search::program_score(q, &a.target)) {
+    let use_prepared = st.apps_prepared.len() == st.apps.len();
+    for (i, a) in st.apps.iter().enumerate() {
+        let matched = if use_prepared {
+            let p = &st.apps_prepared[i];
+            let m = other_prep.as_ref().filter(|_| other.as_deref().is_some_and(|o| o.is_ascii() || !a.name.is_ascii())).and_then(|o| o.score_prepared(p, false)).map(|s| s - 90);
+            q_prep.score_prepared(p, true).max(m)
+        } else {
+            score(&a.name)
+        };
+        if let Some(s) = matched.max(search::program_score(q, &a.target)) {
             // Something already open or pinned is more likely to be meant.
-            let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
+            let known = task_ids.contains(a.id.as_str()) as i32 * 25;
             v.push(app_hit(st, a, s + known + habit(&a.id)));
         }
     }

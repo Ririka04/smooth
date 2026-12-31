@@ -393,22 +393,46 @@ fn detect_wired(entries: &[HidEntry], rules: &[WiredRule], bt_names: &[(String, 
     out
 }
 
-fn poll_once(rules: &[WiredRule], bt_names: &[(String, DeviceKind)]) -> Snapshot {
-    let entries = enumerate_hid();
+fn poll_once_with(entries: &[HidEntry], rules: &[WiredRule], bt_names: &[(String, DeviceKind)]) -> (Snapshot, bool) {
+    let has_fuhlen = entries.iter().any(|e| e.vid == fuhlen::VID && e.pid == fuhlen::PID && e.usage_page == fuhlen::USAGE_PAGE && e.in_len == fuhlen::REPORT_LEN && e.out_len == fuhlen::REPORT_LEN);
+    let has_leobog = entries.iter().any(|e| {
+        e.vid == leobog::VID && e.pid == leobog::PID && e.usage_page == leobog::USAGE_PAGE && e.usage == leobog::USAGE && e.in_len == leobog::REPORT_LEN && e.out_len == leobog::REPORT_LEN
+    });
+    let has_flydigi = entries.iter().any(|e| {
+        (flydigi::is_supported_vid_pid(e.vid, e.pid) && e.usage_page == flydigi::USAGE_PAGE && e.usage <= flydigi::MAX_USAGE && e.in_len >= flydigi::MIN_IN_LEN && e.out_len >= flydigi::MIN_OUT_LEN)
+            || (e.vid == flydigi::XINPUT_VID && e.pid == flydigi::XINPUT_PID)
+    });
+    let count = has_fuhlen as usize + has_leobog as usize + has_flydigi as usize;
+    let (mut fuhlen_res, mut leobog_res, mut flydigi_res) = (None, None, None);
+    if count > 1 {
+        std::thread::scope(|s| {
+            let f = has_fuhlen.then(|| s.spawn(|| poll_fuhlen(entries)));
+            let l = has_leobog.then(|| s.spawn(|| poll_leobog(entries)));
+            let g = has_flydigi.then(|| s.spawn(|| poll_flydigi(entries)));
+            fuhlen_res = f.and_then(|h| h.join().ok().flatten());
+            leobog_res = l.and_then(|h| h.join().ok().flatten());
+            flydigi_res = g.and_then(|h| h.join().ok().flatten());
+        });
+    } else {
+        if has_fuhlen {
+            fuhlen_res = poll_fuhlen(entries);
+        }
+        if has_leobog {
+            leobog_res = poll_leobog(entries);
+        }
+        if has_flydigi {
+            flydigi_res = poll_flydigi(entries);
+        }
+    }
+    let stale = (has_fuhlen && fuhlen_res.is_none()) || (has_leobog && leobog_res.is_none());
     let mut hid = Vec::new();
-    if let Some(r) = poll_fuhlen(&entries) {
-        hid.push(r);
-    }
-    if let Some(r) = poll_leobog(&entries) {
-        hid.push(r);
-    }
-    if let Some(r) = poll_flydigi(&entries) {
-        hid.push(r);
-    }
-    let wired = detect_wired(&entries, rules, bt_names);
+    hid.extend(fuhlen_res);
+    hid.extend(leobog_res);
+    hid.extend(flydigi_res);
+    let wired = detect_wired(entries, rules, bt_names);
     let any_charging = !wired.is_empty() || hid.iter().any(|h| h.state == ReadingState::Charging);
     let any_sleeping = hid.iter().any(|h| h.state == ReadingState::Sleeping);
-    Snapshot { hid, wired, updated_at: unix_now(), any_charging, any_sleeping }
+    (Snapshot { hid, wired, updated_at: unix_now(), any_charging, any_sleeping }, stale)
 }
 
 pub fn start(post: Post<Snapshot>) -> Sender<Cmd> {
@@ -416,11 +440,16 @@ pub fn start(post: Post<Snapshot>) -> Sender<Cmd> {
     crate::util::thread("wireless", move || {
         let mut rules: Vec<WiredRule> = Vec::new();
         let mut bt_names: Vec<(String, DeviceKind)> = Vec::new();
+        let mut cached_entries: Option<Vec<HidEntry>> = None;
         while let Ok(first) = rx.recv() {
             let mut do_poll = false;
+            let mut force_enum = false;
             let mut stop = false;
             let mut handle = |c: Cmd| match c {
-                Cmd::Poll { .. } => do_poll = true,
+                Cmd::Poll { force } => {
+                    do_poll = true;
+                    force_enum |= force;
+                }
                 Cmd::Config { wired_rules, bt_names: bt } => {
                     rules = wired_rules;
                     bt_names = bt;
@@ -435,7 +464,17 @@ pub fn start(post: Post<Snapshot>) -> Sender<Cmd> {
                 break;
             }
             if do_poll {
-                post(poll_once(&rules, &bt_names));
+                if force_enum || cached_entries.is_none() {
+                    cached_entries = Some(enumerate_hid());
+                }
+                let entries = cached_entries.as_deref().unwrap_or(&[]);
+                let (mut snap, stale) = poll_once_with(entries, &rules, &bt_names);
+                if stale && !force_enum {
+                    cached_entries = Some(enumerate_hid());
+                    let fresh = cached_entries.as_deref().unwrap_or(&[]);
+                    snap = poll_once_with(fresh, &rules, &bt_names).0;
+                }
+                post(snap);
             }
         }
     });

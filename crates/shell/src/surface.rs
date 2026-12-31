@@ -186,6 +186,7 @@ impl Body {
             keep
         });
         let hide_todo = self.todo_scroll.as_ref().map(|m| m.0);
+        let mut captured_out = false;
         for i in from..=to {
             if self.strips.contains_key(&i) && !again {
                 continue;
@@ -206,7 +207,10 @@ impl Body {
                     } else {
                         views::body(&mut ui, w);
                     }
-                    *out = ui.done();
+                    if !captured_out {
+                        *out = ui.done();
+                        captured_out = true;
+                    }
                 })
             })?;
             if fresh {
@@ -594,6 +598,23 @@ impl Page {
         };
         let mut b = match was {
             Some(b) if !swap && b.area == area && b.total == total && b.day == day => b,
+            Some(mut b) if !swap && b.area == area && b.day == day => {
+                b.total = total;
+                b.scroll = b.scroll.clamp(0.0, b.limit());
+                let kids = b.scroller.Children()?;
+                let _ = kids.Remove(&b.hover.visual);
+                b.hover = hover(cx, (area.w * cx.scale, total * cx.scale))?;
+                kids.InsertAtTop(&b.hover.visual)?;
+                if let Some(f) = b.ring.take() {
+                    let _ = kids.Remove(&f.visual);
+                }
+                if let Some(f) = b.focus.take() {
+                    let _ = kids.Remove(&f.visual);
+                }
+                glide(&b.scroller, 0.0, -(b.scroll * cx.scale).round(), None)?;
+                b.mark(cx.scale, None)?;
+                b
+            }
             was => {
                 let mut b = Body::new(cx, &self.root, area, total, day)?;
                 if swap {

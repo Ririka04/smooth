@@ -62,6 +62,15 @@ opt-level = "z"
 panic = "abort"
 strip = true
 
+[profile.release.package.smooth-core]
+opt-level = 2
+
+[profile.release.package.smooth-compose]
+opt-level = 2
+
+[profile.release.package.smooth-platform]
+opt-level = 2
+
 # Same speed class as release but builds in seconds; used for day-to-day work.
 [profile.fast]
 inherits = "release"
@@ -72,3 +81,9 @@ opt-level = 1
 panic = "unwind"
 strip = false
 incremental = true
+
+[profile.dev.build-override]
+opt-level = 2
+
+[profile.fast.build-override]
+opt-level = 2

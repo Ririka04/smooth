@@ -240,6 +240,8 @@ pub struct Stash {
     /// How many texts and files are kept, if not `OTHERS`. Takes effect with the next `push` or `tidy`.
     #[serde(skip)]
     pub most: Option<usize>,
+    #[serde(skip)]
+    idx: std::collections::HashMap<u64, usize>,
 }
 
 /// Login codes are never written down, unless somebody pinned one.
@@ -259,6 +261,13 @@ impl Stash {
     pub const fn pictures(others: usize) -> usize {
         others * 2 / 5
     }
+    pub fn rebuild_index(&mut self) {
+        self.idx.clear();
+        self.idx.reserve(self.items.len());
+        for (i, item) in self.items.iter().enumerate() {
+            self.idx.insert(item.id, i);
+        }
+    }
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
@@ -275,7 +284,9 @@ impl Stash {
         }
         let image = new.is_image();
         self.items.insert(0, new);
-        self.trim(image)
+        let gone = self.trim(image);
+        self.rebuild_index();
+        gone
     }
     /// Let go of the oldest ones of a kind while there are too many. The newest always stays.
     fn trim(&mut self, image: bool) -> Vec<String> {
@@ -287,16 +298,22 @@ impl Stash {
             let sum: u64 = of.iter().map(|&i| self.items[i].weight()).sum();
             match of.last() {
                 Some(&last) if of.len() > 1 && (of.len() > most || sum > bytes) => gone.push(self.items.remove(last)),
-                _ => return images(&gone),
+                _ => {
+                    if !gone.is_empty() {
+                        self.rebuild_index();
+                    }
+                    return images(&gone);
+                }
             }
         }
     }
     pub fn get(&self, id: u64) -> Option<&StashItem> {
-        self.items.iter().find(|i| i.id == id)
+        self.idx.get(&id).and_then(|&i| self.items.get(i)).filter(|item| item.id == id).or_else(|| self.items.iter().find(|i| i.id == id))
     }
     pub fn remove(&mut self, id: u64) -> Vec<String> {
         let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| i.id == id);
         self.items = keep;
+        self.rebuild_index();
         images(&gone)
     }
     /// Let go of what is too much, or older than that many days (0: any age), but not of what is pinned.
@@ -309,18 +326,27 @@ impl Stash {
         let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items).into_iter().partition(old);
         self.items = keep;
         let gone = [images(&gone), self.trim(false), self.trim(true)].concat();
-        (self.items.len() < n).then_some(gone)
+        let changed = self.items.len() < n;
+        if changed {
+            self.rebuild_index();
+        }
+        changed.then_some(gone)
     }
     /// Older versions wrote login codes down. True if there were any.
     pub fn forget_codes(&mut self) -> bool {
         let n = self.items.len();
         self.items.retain(|i| !i.passing());
-        self.items.len() < n
+        let changed = self.items.len() < n;
+        if changed {
+            self.rebuild_index();
+        }
+        changed
     }
     /// Pinned things survive.
     pub fn clear(&mut self) -> Vec<String> {
         let (keep, gone) = std::mem::take(&mut self.items).into_iter().partition(|i| i.pinned);
         self.items = keep;
+        self.rebuild_index();
         images(&gone)
     }
     /// What fits a query, pinned ones first, then the newest. Every word has to be in there somewhere.

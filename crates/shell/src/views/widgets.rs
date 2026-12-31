@@ -498,8 +498,7 @@ fn wireless_devices(ui: &mut Ui, mut a: Rect) {
         let mut inner = row.inset(8.0, 6.0);
 
         let t = tier(d.power);
-        let pulse = if t == BatteryTier::Low { wireless_low_pulse_alpha(st.wireless.pulse_step) } else { 1.0 };
-        let col = wireless_tier_color(t, &c).alpha(pulse);
+        let col = wireless_tier_color(t, &c);
         let icon_col = match t {
             BatteryTier::Charging => c.good,
             BatteryTier::Low => col,

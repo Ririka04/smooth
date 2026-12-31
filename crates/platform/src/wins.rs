@@ -8,7 +8,7 @@ use smooth_core::tasks::Aside;
 use smooth_core::{rect, Rect};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -75,10 +75,23 @@ fn cloak(h: HWND) -> u32 {
 pub fn elsewhere(h: isize) -> bool {
     cloaked(hwnd(h)) && !set_aside(hwnd(h))
 }
+static ALL_DESKTOPS: AtomicU8 = AtomicU8::new(0);
+
+/// Clear cached virtual desktop taskbar/Alt+Tab settings after `WM_SETTINGCHANGE`.
+pub fn invalidate_desktops_cache() {
+    ALL_DESKTOPS.store(0, Relaxed);
+}
+
 /// Whether the taskbar and Alt+Tab are to show the windows of all virtual desktops, as set in Windows under Multitasking.
 pub fn all_desktops() -> (bool, bool) {
+    let cached = ALL_DESKTOPS.load(Relaxed);
+    if cached != 0 {
+        return (cached & 2 != 0, cached & 4 != 0);
+    }
     let all = |name| reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", name) == Some(0);
-    (all("VirtualDesktopTaskbarFilter"), all("VirtualDesktopAltTabFilter"))
+    let (bar, switcher) = (all("VirtualDesktopTaskbarFilter"), all("VirtualDesktopAltTabFilter"));
+    ALL_DESKTOPS.store(1 | (bar as u8) << 1 | (switcher as u8) << 2, Relaxed);
+    (bar, switcher)
 }
 pub fn title(h: isize) -> String {
     let mut b = [0u16; 512];
@@ -107,8 +120,16 @@ pub fn front_is_locked() -> bool {
 /// Windows hides a Store app in full screen while another window is in use, just as it hides those of other desktops and what
 /// is left of some that were closed. Only the first can be gone back to from here, and it stays above all others.
 fn set_aside(h: HWND) -> bool {
-    let ask = || unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).and_then(|m| m.IsWindowOnCurrentVirtualDesktop(h)) };
-    store_app_above(h) && ask().is_ok_and(|here| here.as_bool())
+    thread_local! {
+        static VDM: OnceCell<Option<IVirtualDesktopManager>> = const { OnceCell::new() };
+    }
+    if !store_app_above(h) {
+        return false;
+    }
+    VDM.with(|vdm| {
+        let m = vdm.get_or_init(|| unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok() });
+        m.as_ref().and_then(|m| unsafe { m.IsWindowOnCurrentVirtualDesktop(h) }.ok()).is_some_and(|here| here.as_bool())
+    })
 }
 
 /// A window that is there to stay, and not a menu or the like?
@@ -642,20 +663,31 @@ fn above(h: isize, other: isize) -> bool {
 /// The monitors filled with the picture of a smaller game. Lossless Scaling shows it in a window like those of the overlays that
 /// `fullscreen` leaves out, and nothing but the name of the program tells them apart.
 pub fn scaled() -> Vec<isize> {
-    let on = |w: HWND| unsafe {
-        let ex = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32);
-        // What takes longer comes last. Few windows are above all others, and hardly one of them is as large as this.
-        if !ex.contains(WS_EX_TOPMOST) || !IsWindowVisible(w).as_bool() || cloaked(w) {
-            return None;
+    unsafe extern "system" fn check(w: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let ex = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32);
+            // What takes longer comes last. Few windows are above all others, and hardly one of them is as large as this.
+            if !ex.contains(WS_EX_TOPMOST) || !IsWindowVisible(w).as_bool() || cloaked(w) {
+                return true.into();
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(w, &mut r).is_err() {
+                return true.into();
+            }
+            let m = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
+            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let there = GetMonitorInfoW(m, &mut i).as_bool() && is_fullscreen_window(&class(w), WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32), IsZoomed(w).as_bool(), r, i.rcMonitor, || false);
+            if there && process_path(pid(w)).is_some_and(|exe| is_scaler(&exe)) {
+                (*(l.0 as *mut Vec<isize>)).push(m.0 as isize);
+            }
+            true.into()
         }
-        let mut r = RECT::default();
-        GetWindowRect(w, &mut r).ok()?;
-        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
-        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let there = GetMonitorInfoW(m, &mut i).as_bool() && is_fullscreen_window(&class(w), WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32), IsZoomed(w).as_bool(), r, i.rcMonitor, || false);
-        (there && process_path(pid(w)).is_some_and(|exe| is_scaler(&exe))).then_some(m.0 as isize)
-    };
-    all().into_iter().filter_map(on).collect()
+    }
+    let mut out = vec![];
+    unsafe {
+        let _ = EnumWindows(Some(check), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
 }
 fn is_scaler(exe: &str) -> bool {
     file_stem(exe).eq_ignore_ascii_case("LosslessScaling")
@@ -779,19 +811,24 @@ pub fn watch_xbox(post: Post<bool>) {
 /// and those that fill the screen with an ordinary window. `exe` is a full path in small letters.
 pub fn listed_game(exe: &str) -> bool {
     const LIST: &str = r"System\GameConfigStore\Children";
-    /// A game started for the first time may join the list a moment later, so a no is asked about again.
-    const AGAIN: Duration = Duration::from_secs(5);
-    thread_local!(static LAST: RefCell<(String, bool, Option<Instant>)> = const { RefCell::new((String::new(), false, None)) });
+    /// Refresh the cached game list at most once per minute.
+    const TTL: Duration = Duration::from_secs(60);
+    static GAMES: Mutex<Option<(Instant, HashSet<String>)>> = Mutex::new(None);
     if exe.is_empty() {
         return false;
     }
-    LAST.with_borrow_mut(|last| {
-        if last.0 != exe || !last.1 && last.2.is_none_or(|t| t.elapsed() > AGAIN) {
-            let yes = reg_keys(HKEY_CURRENT_USER, LIST).iter().any(|k| reg_text(HKEY_CURRENT_USER, &format!("{LIST}\\{k}"), "MatchedExeFullPath").is_some_and(|p| p.to_lowercase() == exe));
-            *last = (exe.into(), yes, Some(Instant::now()));
+    let mut cache = GAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = cache.as_ref().is_none_or(|(at, _)| at.elapsed() > TTL);
+    if stale {
+        let mut set = HashSet::new();
+        for k in reg_keys(HKEY_CURRENT_USER, LIST) {
+            if let Some(p) = reg_text(HKEY_CURRENT_USER, &format!("{LIST}\\{k}"), "MatchedExeFullPath") {
+                set.insert(p.to_lowercase());
+            }
         }
-        last.1
-    })
+        *cache = Some((Instant::now(), set));
+    }
+    cache.as_ref().is_some_and(|(_, set)| set.contains(exe))
 }
 
 /// What Explorer puts its own surfaces in: the bubbles for volume and brightness, but also Alt+Tab and Task View.

@@ -97,6 +97,44 @@ pub fn other_layout(query: &str) -> Option<String> {
     query.chars().map(|c| if same(c) { Some(c) } else { from.chars().zip(to.chars()).find(|x| x.0 == c).map(|x| x.1) }).collect()
 }
 
+#[derive(Clone, Debug)]
+pub struct PreparedName {
+    name: Vec<char>,
+    low: Vec<char>,
+}
+impl PreparedName {
+    pub fn new(text: &str) -> Self {
+        let name = letters(text);
+        let low = name.iter().map(|&c| fold(c)).collect();
+        Self { name, low }
+    }
+}
+
+pub struct Query {
+    words: Vec<Vec<char>>,
+}
+impl Query {
+    pub fn prepare(query: &str) -> Self {
+        let words = query.split_whitespace().map(|w| plain(w).chars().collect::<Vec<_>>()).filter(|w| !w.is_empty()).collect();
+        Self { words }
+    }
+    pub fn score_prepared(&self, target: &PreparedName, slips: bool) -> Option<i32> {
+        if self.words.is_empty() {
+            return None;
+        }
+        let (name, low) = (&target.name, &target.low);
+        let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
+        let mut total = 0;
+        for q in &self.words {
+            total += word_score(q, low, &start).or_else(|| (slips && slipped(q, low, &start)).then_some(80))?;
+        }
+        Some(total - (low.len() as i32) / 4)
+    }
+    pub fn score_str(&self, name: &str, slips: bool) -> Option<i32> {
+        self.score_prepared(&PreparedName::new(name), slips)
+    }
+}
+
 /// Higher is better; `None` when `query` does not match. Every query word must match somewhere, each may have one slip.
 pub fn score(query: &str, name: &str) -> Option<i32> {
     rank(query, name, true)
@@ -106,20 +144,7 @@ pub fn score_exact(query: &str, name: &str) -> Option<i32> {
     rank(query, name, false)
 }
 fn rank(query: &str, name: &str, slips: bool) -> Option<i32> {
-    let name = letters(name);
-    let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
-    let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
-    let mut total = 0;
-    let mut any = false;
-    for word in query.split_whitespace() {
-        let q: Vec<char> = plain(word).chars().collect();
-        if q.is_empty() {
-            continue;
-        }
-        any = true;
-        total += word_score(&q, &low, &start).or_else(|| (slips && slipped(&q, &low, &start)).then_some(80))?;
-    }
-    any.then_some(total - (low.len() as i32) / 4)
+    Query::prepare(query).score_str(name, slips)
 }
 
 /// Whether each word of `query` is somewhere in one of the texts.

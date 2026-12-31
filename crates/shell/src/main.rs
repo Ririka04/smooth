@@ -56,9 +56,10 @@ fn main() {
         }
     };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    smooth_core::i18n::set_language(util::system_look().language);
+    let look = util::system_look();
+    smooth_core::i18n::set_language(look.language);
     match first {
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" => run(first == "--try", look),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -87,7 +88,7 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn run(trial: bool, look: util::SystemLook) {
     let since = Instant::now();
     while !guard::alone() {
         // One that is about to end no longer answers. Then this one takes its place.
@@ -101,7 +102,9 @@ fn run(trial: bool) {
     let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
-        taskbar::give_back(PATIENCE);
+        if taskbar::hidden() {
+            taskbar::give_back(PATIENCE);
+        }
         guard::start();
         if !how.hands_off {
             install::mend_autostart();
@@ -114,7 +117,7 @@ fn run(trial: bool) {
         before(p);
         panicked()
     }));
-    if let Err(e) = app::start(how) {
+    if let Err(e) = app::start(how, look) {
         taskbar::give_back(PATIENCE);
         install::failed(&e);
         std::process::exit(1);

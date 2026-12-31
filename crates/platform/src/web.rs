@@ -1,8 +1,30 @@
 //! Fetching documents, and new versions of the program.
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use windows::core::*;
 use windows::Win32::Foundation::{ERROR_FILE_TOO_LARGE, E_INVALIDARG};
 use windows::Win32::Networking::WinHttp::*;
+
+struct Session(*mut c_void);
+unsafe impl Send for Session {}
+unsafe impl Sync for Session {}
+
+fn shared_session() -> Option<*mut c_void> {
+    static SESSION: OnceLock<Option<Session>> = OnceLock::new();
+    SESSION
+        .get_or_init(|| unsafe {
+            let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
+            let s = WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0);
+            if s.is_null() {
+                None
+            } else {
+                let _ = WinHttpSetTimeouts(s, 5000, 5000, 5000, 10000);
+                Some(Session(s))
+            }
+        })
+        .as_ref()
+        .map(|s| s.0)
+}
 
 struct Handle(*mut c_void);
 impl Handle {
@@ -57,11 +79,18 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         // SAFETY: the host pointer lies inside wide, which outlives this block.
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
-        let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
-        let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
+        let tmp_session;
+        let session = match shared_session() {
+            Some(s) => s,
+            None => {
+                let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
+                tmp_session = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+                WinHttpSetTimeouts(tmp_session.0, 5000, 5000, 5000, 10000)?;
+                tmp_session.0
+            }
+        };
         // No compression: with it, reading fails on some machines, and the documents are small.
-        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
+        let c = Handle::new(WinHttpConnect(session, &host, u.nPort, 0))?;
         let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
         WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;

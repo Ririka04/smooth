@@ -519,6 +519,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
         let mut ring = vec![0f32; N];
         let mut at = 0;
         let mut dance = Dance::default();
+        let (mut re, mut im) = ([0f32; N], [0f32; N]);
         while LISTENING.load(Relaxed) == me {
             std::thread::sleep(Duration::from_millis(33));
             if LISTENING.load(Relaxed) != me {
@@ -537,7 +538,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
-            if let Some(levels) = dance.step(if any { bands(&ring, at, rate) } else { [SILENCE; BANDS] }) {
+            if let Some(levels) = dance.step(if any { bands_into(&ring, at, rate, &mut re, &mut im) } else { [SILENCE; BANDS] }) {
                 if LISTENING.load(Relaxed) == me {
                     *flat = levels == [0.0; BANDS];
                     post(levels);
@@ -596,11 +597,17 @@ impl Dance {
     }
 }
 
-/// Loudness of five bands in dB, from the last `N` samples.
-fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
-    let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
-    let mut im = vec![0f32; N];
-    fft(&mut re, &mut im);
+/// Precomputed Hann window of length `N`.
+static HANN: std::sync::LazyLock<[f32; N]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()));
+
+/// Loudness of five bands in dB, from the last `N` samples, reusing scratch buffers.
+fn bands_into(ring: &[f32], at: usize, rate: f32, re: &mut [f32; N], im: &mut [f32; N]) -> [f32; BANDS] {
+    let hann = &*HANN;
+    for i in 0..N {
+        re[i] = ring[(at + i) % N] * hann[i];
+        im[i] = 0.0;
+    }
+    fft(re, im);
     const EDGES: [f32; BANDS + 1] = [50.0, 160.0, 400.0, 1000.0, 3000.0, 10000.0];
     std::array::from_fn(|b| {
         let i = |hz: f32| ((hz * N as f32 / rate) as usize).clamp(1, N / 2 - 1);
@@ -609,6 +616,13 @@ fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
         // Music gets quieter towards the treble; lift it so that all bars dance.
         20.0 * (peak * (1.0 + b as f32 * 0.9)).max(1e-6).log10()
     })
+}
+
+/// Loudness of five bands in dB, from the last `N` samples.
+#[cfg(test)]
+fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
+    let (mut re, mut im) = ([0f32; N], [0f32; N]);
+    bands_into(ring, at, rate, &mut re, &mut im)
 }
 fn fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();

@@ -44,6 +44,11 @@ pub struct GlassStyle {
     shadow_reach: f32,
     /// How far it falls, and which way.
     shadow_drop: (f32, f32),
+    live: RefCell<Option<(bool, CompositionBrush)>>,
+    frost: RefCell<Option<CompositionBrush>>,
+    tint: RefCell<Option<((Color, Color), CompositionLinearGradientBrush)>>,
+    rim: RefCell<Option<((Color, Color), CompositionLinearGradientBrush)>>,
+    solid: RefCell<Option<(Color, CompositionColorBrush)>>,
 }
 
 impl GlassStyle {
@@ -64,7 +69,71 @@ impl GlassStyle {
         };
         let shadow = if strength > 0.0 { Some(make()?) } else { None };
         let drop = (reach * 0.18).round();
-        Ok(GlassStyle { backdrop, shadow, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
+        Ok(GlassStyle {
+            backdrop,
+            shadow,
+            shadow_reach: reach,
+            shadow_drop: (way.0 * drop, way.1 * drop),
+            live: RefCell::new(None),
+            frost: RefCell::new(None),
+            tint: RefCell::new(None),
+            rim: RefCell::new(None),
+            solid: RefCell::new(None),
+        })
+    }
+    fn solid_brush(&self, c: &Compositor, col: Color) -> Result<CompositionColorBrush> {
+        if let Some((was, b)) = self.solid.borrow().as_ref() {
+            if *was == col {
+                return Ok(b.clone());
+            }
+        }
+        let b = c.CreateColorBrushWithColor(ui_color(col))?;
+        *self.solid.borrow_mut() = Some((col, b.clone()));
+        Ok(b)
+    }
+    fn live_brush(&self, c: &Compositor, p: &Palette) -> Result<CompositionBrush> {
+        if let Some((dark, b)) = self.live.borrow().as_ref() {
+            if *dark == p.dark {
+                return Ok(b.clone());
+            }
+        }
+        let b: CompositionBrush = if let Ok(behind) = c.CreateHostBackdropBrush() {
+            // Raw blur washes colours out; put some life back.
+            let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+            let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
+            let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+            brush.SetSourceParameter(h!("behind"), &behind)?;
+            brush.cast()?
+        } else {
+            self.solid_brush(c, p.solid)?.cast()?
+        };
+        *self.live.borrow_mut() = Some((p.dark, b.clone()));
+        Ok(b)
+    }
+    fn frost_brush(&self, c: &Compositor) -> Result<CompositionBrush> {
+        if let Some(b) = self.frost.borrow().as_ref() {
+            return Ok(b.clone());
+        }
+        let src = CompositionEffectSourceParameter::Create(h!("below"))?;
+        let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, self.shadow_reach * 0.6))?.CreateBrush()?;
+        brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
+        let b: CompositionBrush = brush.cast()?;
+        *self.frost.borrow_mut() = Some(b.clone());
+        Ok(b)
+    }
+    fn gradient_brush(&self, slot: &RefCell<Option<((Color, Color), CompositionLinearGradientBrush)>>, c: &Compositor, stops: (Color, Color)) -> Result<CompositionLinearGradientBrush> {
+        if let Some((was, b)) = slot.borrow().as_ref() {
+            if *was == stops {
+                return Ok(b.clone());
+            }
+        }
+        let g = c.CreateLinearGradientBrush()?;
+        g.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        g.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(stops.0))?)?;
+        g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(stops.1))?)?;
+        *slot.borrow_mut() = Some((stops, g.clone()));
+        Ok(g)
     }
 }
 
@@ -220,28 +289,14 @@ impl Glass {
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
         match &s.backdrop {
-            Backdrop::Live => {
-                if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
-                    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
-                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                    brush.SetSourceParameter(h!("behind"), &behind)?;
-                    self.backdrop.SetBrush(&brush)?;
-                } else {
-                    self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
-                }
-            }
+            Backdrop::Live => self.backdrop.SetBrush(&s.live_brush(c, p)?)?,
             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
-            Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
+            Backdrop::Solid => self.backdrop.SetBrush(&s.solid_brush(c, p.solid)?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
-                let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
-                brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
-                f.SetBrush(&brush)?;
+                f.SetBrush(&s.frost_brush(c)?)?;
             }
             f.SetIsVisible(live)?;
         }
@@ -256,18 +311,10 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
-        let tint = c.CreateLinearGradientBrush()?;
-        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        let tint = s.gradient_brush(&s.tint, c, p.tint)?;
         self.tint.SetBrush(&tint)?;
 
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.0))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.1))?)?;
+        let rim = s.gradient_brush(&s.rim, c, p.rim)?;
         let line = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
         line.SetStrokeBrush(&rim)?;
         line.SetStrokeThickness(if p.edge.is_some() { 2.0 } else { 1.0 })?;

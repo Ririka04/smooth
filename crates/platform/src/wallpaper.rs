@@ -55,16 +55,28 @@ pub fn current(x: i32, y: i32) -> Picture {
     read().unwrap_or(Picture::Colour(20, 22, 30))
 }
 
+/// Decode the wallpaper source image once at `max` pixels on its longest side.
+pub fn load_source(p: &Picture, max: u32) -> Option<Pixels> {
+    match p {
+        Picture::Colour(..) => None,
+        Picture::File(f) => image::load(f, max).ok(),
+    }
+}
+
+/// Crop an already-decoded wallpaper source to `w`×`h`, or return a solid color.
+pub fn pixels_from(src: Option<&Pixels>, p: &Picture, w: u32, h: u32) -> Pixels {
+    let plain = |r: u8, g: u8, b: u8| Pixels { w, h, bgra: [b, g, r, 255].repeat((w * h) as usize) };
+    match (src, p) {
+        (Some(i), _) => crop(i, w, h),
+        (None, Picture::Colour(r, g, b)) => plain(*r, *g, *b),
+        (None, Picture::File(_)) => plain(20, 22, 30),
+    }
+}
+
 /// The desktop at `w`×`h`, cropped the way Windows fills the screen.
 pub fn pixels(p: &Picture, w: u32, h: u32) -> Pixels {
-    let plain = |r: u8, g: u8, b: u8| Pixels { w, h, bgra: [b, g, r, 255].repeat((w * h) as usize) };
-    match p {
-        Picture::Colour(r, g, b) => plain(*r, *g, *b),
-        Picture::File(f) => match image::load(f, w.max(h) * 2) {
-            Ok(i) => crop(&i, w, h),
-            Err(_) => plain(20, 22, 30),
-        },
-    }
+    let src = load_source(p, w.max(h) * 2);
+    pixels_from(src.as_ref(), p, w, h)
 }
 fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
     let k = (w as f32 / i.w as f32).max(h as f32 / i.h as f32);
@@ -80,6 +92,11 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
         }
     }
     Pixels { w, h, bgra: out }
+}
+
+/// High-resolution horizontal band of an already-decoded desktop wallpaper (3.2:1) for the Start Hero card.
+pub fn hero_band_from(src: Option<&Pixels>) -> Option<Pixels> {
+    src.map(band)
 }
 
 /// High-resolution horizontal band of the desktop wallpaper (3.2:1) for the Start Hero card.

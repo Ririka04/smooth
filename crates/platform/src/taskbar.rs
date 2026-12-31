@@ -245,6 +245,10 @@ pub fn hidden() -> bool {
     note().exists()
 }
 pub fn hide() {
+    hide_then(|| {});
+}
+/// Hide the Windows taskbar on the worker thread and invoke `after` once done, without blocking the caller.
+pub fn hide_then(after: impl FnOnce() + Send + 'static) {
     ask(|| {
         let state = (!hidden()).then(state);
         if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
@@ -258,6 +262,7 @@ pub fn hide() {
         clear_all();
         set_state(ABS_AUTOHIDE);
         clear_all();
+        after();
     });
 }
 /// Hide what Explorer has made anew, such as the taskbar of another screen.

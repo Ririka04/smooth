@@ -117,8 +117,10 @@ fn new_ones(known: &[(App, bool)], found: Vec<(App, bool)>) -> Vec<(App, bool)> 
     out
 }
 
-/// Fill in Start Menu `.lnk` shortcut paths (always) and Start Menu folders (when `folders` is true).
-pub fn scan_start_menu(apps: &mut [App], folders: bool) {
+/// Fill in Start Menu `.lnk` shortcut paths (always), Start Menu folders (when `folders` is true),
+/// and return shortcut creation times keyed by lowercased file stem so `newly_added_with_shortcuts`
+/// can avoid walking the Start Menu directories a second time.
+pub fn scan_start_menu_with_times(apps: &mut [App], folders: bool) -> std::collections::HashMap<String, std::time::SystemTime> {
     // As Windows shows it, which can be in another language than on the disk.
     let shown = |p: &Path| item(&p.to_string_lossy()).and_then(|i| unsafe { i.GetDisplayName(SIGDN_NORMALDISPLAY) }).map(take).ok();
     #[allow(clippy::type_complexity)]
@@ -130,6 +132,7 @@ pub fn scan_start_menu(apps: &mut [App], folders: bool) {
         skip: &[PathBuf],
         out: &mut Vec<(String, Option<String>)>,
         shortcuts: &mut std::collections::HashMap<String, String>,
+        times: &mut std::collections::HashMap<String, std::time::SystemTime>,
         want_folders: bool,
     ) {
         for f in std::fs::read_dir(at).into_iter().flatten().flatten() {
@@ -138,10 +141,15 @@ pub fn scan_start_menu(apps: &mut [App], folders: bool) {
                 if depth < 5 && !skip.contains(&p) {
                     // Windows shows one level: what is in a folder of a folder is in the first one.
                     let name = if want_folders { folder.map(str::to_string).or_else(|| shown(&p)) } else { None };
-                    walk(&p, name.as_deref(), depth + 1, shown, skip, out, shortcuts, want_folders);
+                    walk(&p, name.as_deref(), depth + 1, shown, skip, out, shortcuts, times, want_folders);
                 }
             } else if p.extension().is_some_and(|e| ["lnk", "url", "appref-ms"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
                 let is_lnk = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+                if is_lnk && depth <= 4 {
+                    if let (Some(stem), Ok(at_time)) = (p.file_stem(), f.metadata().and_then(|m| m.created())) {
+                        times.insert(stem.to_string_lossy().to_lowercase(), at_time);
+                    }
+                }
                 if let Some(n) = shown(&p) {
                     if is_lnk {
                         shortcuts.insert(n.to_lowercase(), p.to_string_lossy().into_owned());
@@ -157,9 +165,10 @@ pub fn scan_start_menu(apps: &mut [App], folders: bool) {
     let skip: Vec<PathBuf> = [&FOLDERID_Startup, &FOLDERID_CommonStartup].into_iter().filter_map(known_dir).collect();
     let mut out = vec![];
     let mut shortcuts = std::collections::HashMap::new();
+    let mut times = std::collections::HashMap::new();
     // CommonPrograms first, then user Programs so user shortcuts take precedence.
     for root in [&FOLDERID_CommonPrograms, &FOLDERID_Programs].into_iter().filter_map(known_dir) {
-        walk(&root, None, 0, &shown, &skip, &mut out, &mut shortcuts, folders);
+        walk(&root, None, 0, &shown, &skip, &mut out, &mut shortcuts, &mut times, folders);
     }
     apply_start_shortcuts(apps, &shortcuts);
     if folders {
@@ -168,6 +177,12 @@ pub fn scan_start_menu(apps: &mut [App], folders: bool) {
             a.folder = homes.get(&a.name.to_lowercase()).cloned().unwrap_or_default();
         }
     }
+    times
+}
+
+/// Fill in Start Menu `.lnk` shortcut paths (always) and Start Menu folders (when `folders` is true).
+pub fn scan_start_menu(apps: &mut [App], folders: bool) {
+    let _ = scan_start_menu_with_times(apps, folders);
 }
 
 fn apply_start_shortcuts(apps: &mut [App], shortcuts: &std::collections::HashMap<String, String>) {
@@ -259,25 +274,58 @@ const LISTS: [(HKEY, &str); 3] = [
     (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
     (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
 ];
+/// Read a string or DWORD value from an already-open registry key using a reusable buffer.
+fn open_reg_text(hkey: HKEY, name: &str, buf: &mut [u8; 1024]) -> String {
+    use windows::Win32::System::Registry::{RegQueryValueExW, REG_VALUE_TYPE};
+    let mut len = buf.len() as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    let name_h = HSTRING::from(name);
+    let err = unsafe { RegQueryValueExW(hkey, &name_h, None, Some(&mut kind), Some(buf.as_mut_ptr()), Some(&mut len)) };
+    if err.is_ok() {
+        return crate::util::utf16(&buf[..len as usize]);
+    }
+    if err == ERROR_MORE_DATA && len > 0 {
+        let mut big = vec![0u8; len as usize];
+        if unsafe { RegQueryValueExW(hkey, &name_h, None, Some(&mut kind), Some(big.as_mut_ptr()), Some(&mut len)) }.is_ok() {
+            return crate::util::utf16(&big[..len as usize]);
+        }
+    }
+    String::new()
+}
+fn open_reg_u32(hkey: HKEY, name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{RegQueryValueExW, REG_DWORD, REG_VALUE_TYPE};
+    let (mut v, mut len, mut kind) = (0u32, 4u32, REG_VALUE_TYPE::default());
+    let ok = unsafe { RegQueryValueExW(hkey, &HSTRING::from(name), None, Some(&mut kind), Some(&mut v as *mut _ as _), Some(&mut len)) }.is_ok();
+    (ok && kind == REG_DWORD).then_some(v)
+}
+
 /// What "Installed apps" in the settings of Windows lists, except packages.
 fn entries() -> Vec<Entry> {
     let mut out = vec![];
+    let mut buf = [0u8; 1024];
     for (n, (root, list)) in LISTS.into_iter().enumerate() {
         for k in reg_keys(root, list) {
             let at = format!("{list}\\{k}");
-            let text = |v| reg_text(root, &at, v).unwrap_or_default();
-            let on = |v| reg_u32(root, &at, v) == Some(1);
-            let name = text("DisplayName");
-            if name.is_empty() || on("SystemComponent") || on("NoRemove") || !text("ParentKeyName").is_empty() {
+            let mut hkey = HKEY::default();
+            if unsafe { RegOpenKeyExW(root, &HSTRING::from(&at), None, KEY_READ, &mut hkey) }.is_err() {
                 continue;
             }
-            let mut command = removal::msi(&text("UninstallString"));
-            if command.is_empty() && on("WindowsInstaller") {
+            let name = open_reg_text(hkey, "DisplayName", &mut buf);
+            let skip = name.is_empty() || open_reg_u32(hkey, "SystemComponent") == Some(1) || open_reg_u32(hkey, "NoRemove") == Some(1) || !open_reg_text(hkey, "ParentKeyName", &mut buf).is_empty();
+            if skip {
+                let _ = unsafe { RegCloseKey(hkey) };
+                continue;
+            }
+            let mut command = removal::msi(&open_reg_text(hkey, "UninstallString", &mut buf));
+            if command.is_empty() && open_reg_u32(hkey, "WindowsInstaller") == Some(1) {
                 command = format!("MsiExec.exe /X{k}");
             }
             if !command.is_empty() {
-                out.push(Entry { key: format!("{n}{k}"), name, place: text("InstallLocation"), icon: text("DisplayIcon"), command });
+                let place = open_reg_text(hkey, "InstallLocation", &mut buf);
+                let icon = open_reg_text(hkey, "DisplayIcon", &mut buf);
+                out.push(Entry { key: format!("{n}{k}"), name, place, icon, command });
             }
+            let _ = unsafe { RegCloseKey(hkey) };
         }
     }
     out
@@ -412,6 +460,20 @@ fn bare(id: &str, px: i32, light: bool) -> Option<Pixels> {
     })
 }
 
+/// Ids of recently installed apps (newest first), reusing shortcut creation times collected by
+/// `scan_start_menu_with_times` so the Start Menu directories are not walked twice.
+pub fn newly_added_with_shortcuts(apps: &[App], shortcuts: &std::collections::HashMap<String, std::time::SystemTime>) -> Vec<String> {
+    use std::time::SystemTime;
+    let packages = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Packages"));
+    let since = |app: &App| match app.id.split_once('!') {
+        Some((family, _)) => std::fs::metadata(packages.as_ref()?.join(family)).ok()?.created().ok(),
+        None => shortcuts.get(&app.name.to_lowercase()).copied(),
+    };
+    let install_secs = reg_u32(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "InstallDate").unwrap_or(0);
+    let windows = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(install_secs));
+    newest(apps, since, SystemTime::now(), windows)
+}
+
 /// Ids of recently installed apps (newest first), scanning Start Menu shortcuts and Store package folders.
 pub fn newly_added(apps: &[App]) -> Vec<String> {
     use std::collections::HashMap;
@@ -438,14 +500,7 @@ pub fn newly_added(apps: &[App]) -> Vec<String> {
     for root in [env("ProgramData"), env("APPDATA")].into_iter().flatten() {
         note_shortcuts(&root.join(r"Microsoft\Windows\Start Menu\Programs"), DEEPEST, &mut shortcuts);
     }
-    let packages = env("LOCALAPPDATA").map(|p| p.join("Packages"));
-    let since = |app: &App| match app.id.split_once('!') {
-        Some((family, _)) => std::fs::metadata(packages.as_ref()?.join(family)).ok()?.created().ok(),
-        None => shortcuts.get(&app.name.to_lowercase()).copied(),
-    };
-    let install_secs = reg_u32(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "InstallDate").unwrap_or(0);
-    let windows = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::from(install_secs));
-    newest(apps, since, SystemTime::now(), windows)
+    newly_added_with_shortcuts(apps, &shortcuts)
 }
 
 fn newest(apps: &[App], since: impl Fn(&App) -> Option<std::time::SystemTime>, now: std::time::SystemTime, windows: std::time::SystemTime) -> Vec<String> {

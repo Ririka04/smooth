@@ -96,6 +96,8 @@ pub enum Ev {
     Drop(isize, crate::drop::Load, (i32, i32), Vec<String>, Vec<Vec<u8>>, Option<String>),
     /// A screen reader or another tool wants something from the place with this number.
     Ask(isize, usize, crate::uia::Ask),
+    /// A UIA client probed a window for the first time; publish the snapshot now.
+    UiaWake,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,8 +260,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Wheel(me, Wheel::new((w.0 >> 16) as i16 as i32), x, y));
             }
             WM_SETCURSOR => {
-                if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
-                    SetCursor(Some(c));
+                thread_local! {
+                    static ARROW: isize = unsafe { LoadCursorW(None, IDC_ARROW).map_or(0, |c| c.0 as isize) };
+                    static IBEAM: isize = unsafe { LoadCursorW(None, IDC_IBEAM).map_or(0, |c| c.0 as isize) };
+                }
+                let raw = if TEXT_CURSOR.get() { IBEAM.with(|c| *c) } else { ARROW.with(|c| *c) };
+                if raw != 0 {
+                    SetCursor(Some(HCURSOR(raw as _)));
                 }
                 return LRESULT(1);
             }
@@ -539,11 +546,18 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
 fn takes_front(h: HWND) -> bool {
     unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 }
 }
+static FRONT_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Update the cached `front_is_locked()` state when the foreground window changes.
+pub fn set_front_locked(locked: bool) {
+    FRONT_LOCKED.store(locked, Ordering::Relaxed);
+}
+
 /// Over some Store apps Windows gives the front to nobody but a window that is clicked. So there ours has to be one that a
 /// click activates, or nothing on the bar could bring another program forward. Windows looks at this before it tells us of
 /// the click.
 fn let_click_take_front(h: HWND) {
-    let wanted = smooth_platform::wins::front_is_locked();
+    let wanted = FRONT_LOCKED.load(Ordering::Relaxed);
     if wanted != takes_front(h) {
         unsafe { SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) ^ WS_EX_NOACTIVATE.0 as i32) };
     }

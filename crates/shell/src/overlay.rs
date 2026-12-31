@@ -372,6 +372,7 @@ impl Overlay {
         if !game {
             win::visible(input, true);
         }
+        crate::uia::register(input);
         Ok(o)
     }
     /// Where the icon of an app rests, in pixels of the desktop.

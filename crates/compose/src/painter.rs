@@ -62,12 +62,28 @@ pub struct Shared {
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
+    widths_len: Cell<usize>,
     /// Texts that did not fit where they were drawn, once somebody asked for them.
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
 
-/// The size of a line of text, by its text, size, weight and digits.
-type Widths = HashMap<(String, u32, u16, char), (f32, f32)>;
+/// The size of a line of text, bucketed by `(size, weight, zero, wrap_key)` so lookups borrow `&str` with zero allocation.
+type Widths = HashMap<(u32, u16, char, u32), HashMap<String, (f32, f32)>>;
+
+fn with_utf16<R>(s: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    if s.len() <= 256 {
+        let mut buf = [0u16; 256];
+        let mut n = 0;
+        for u in s.encode_utf16() {
+            buf[n] = u;
+            n += 1;
+        }
+        f(&buf[..n])
+    } else {
+        let buf: Vec<u16> = s.encode_utf16().collect();
+        f(&buf)
+    }
+}
 
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
@@ -81,6 +97,7 @@ impl Shared {
                 old_icons: false,
                 tabular,
                 widths: Default::default(),
+                widths_len: Cell::new(0),
                 cut: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
@@ -98,6 +115,7 @@ impl Shared {
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+        self.widths_len.set(0);
     }
     /// Texts that were drawn since the last call and had to be cut. Nothing is collected before the first one.
     pub fn cut(&self) -> Vec<String> {
@@ -110,6 +128,7 @@ impl Shared {
             *self.locale.borrow_mut() = tag.into();
             self.formats.borrow_mut().clear();
             self.widths.borrow_mut().clear();
+            self.widths_len.set(0);
         }
         news
     }
@@ -185,7 +204,7 @@ impl Shared {
     fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
         unsafe {
             let f = self.format(size, weight, Align::Left, wrap.is_some(), false, false)?;
-            let l = self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, wrap.unwrap_or(1e5), 1e5)?;
+            let l = with_utf16(text, |utf| self.dwrite.CreateTextLayout(utf, &f, wrap.unwrap_or(1e5), 1e5))?;
             l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
             Ok(l)
         }
@@ -195,19 +214,31 @@ impl Shared {
         self.measured(text, size, weight, wrap, self.zero.get())
     }
     fn measured(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>, zero: char) -> (f32, f32) {
-        let key = (text.to_string(), (size * 100.0) as u32, weight, zero);
-        if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
+        let wrap_key = wrap.map_or(0u32, |w| (w * 10.0).round().max(1.0) as u32);
+        let bucket_key = ((size * 100.0) as u32, weight, zero, wrap_key);
+        if let Some(m) = self.widths.borrow().get(&bucket_key).and_then(|b| b.get(text)) {
             return *m;
         }
         let mut m = DWRITE_TEXT_METRICS::default();
         let Ok(()) = self.layout(&shown(text, zero, false), size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
-        if wrap.is_none() {
-            let mut w = self.widths.borrow_mut();
-            if w.len() > 2000 {
-                w.clear();
+        let mut w = self.widths.borrow_mut();
+        if self.widths_len.get() >= 2500 {
+            let mut total = 0usize;
+            for bucket in w.values_mut() {
+                let mut keep = true;
+                bucket.retain(|_, _| {
+                    let k = keep;
+                    keep = !keep;
+                    k
+                });
+                total += bucket.len();
             }
-            w.insert(key, out);
+            w.retain(|_, b| !b.is_empty());
+            self.widths_len.set(total);
+        }
+        if w.entry(bucket_key).or_default().insert(text.to_string(), out).is_none() {
+            self.widths_len.set(self.widths_len.get() + 1);
         }
         out
     }
@@ -333,6 +364,7 @@ pub struct Painter<'a> {
     mirrored: bool,
     /// Texts keep the digits they have.
     verbatim: Cell<bool>,
+    solid: Option<ID2D1SolidColorBrush>,
 }
 
 fn c(v: Color) -> D2D1_COLOR_F {
@@ -347,11 +379,15 @@ fn v2(x: f32, y: f32) -> Vector2 {
 
 impl<'a> Painter<'a> {
     pub(crate) fn new(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32)) -> Self {
+        let solid = unsafe { dc.CreateSolidColorBrush(&c(Color::WHITE), None).ok() };
+        Self::with_brush(dc, gfx, base, scale, size, solid)
+    }
+    fn with_brush(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32), solid: Option<ID2D1SolidColorBrush>) -> Self {
         unsafe {
             dc.SetTransform(&base);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
-        Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![], mirrored: false, verbatim: Cell::new(false) }
+        Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![], mirrored: false, verbatim: Cell::new(false), solid }
     }
     /// Lay everything out from right to left. Who draws goes on counting from the left; only here it is turned around.
     /// Pictures, rings and the letters themselves stay as they are.
@@ -400,8 +436,13 @@ impl<'a> Painter<'a> {
         let a = self.at(a);
         a.x < self.seen.right() && a.right() > self.seen.x && a.y < self.seen.bottom() && a.bottom() > self.seen.y
     }
-    fn brush(&self, col: Color) -> Option<ID2D1SolidColorBrush> {
-        unsafe { self.dc.CreateSolidColorBrush(&c(col), None).ok() }
+    fn brush(&self, col: Color) -> Option<&ID2D1SolidColorBrush> {
+        if let Some(b) = &self.solid {
+            unsafe { b.SetColor(&c(col)) };
+            Some(b)
+        } else {
+            None
+        }
     }
     fn gradient(&self, stops: &[(f32, Color)], a: (f32, f32), b: (f32, f32)) -> Option<ID2D1LinearGradientBrush> {
         unsafe {
@@ -417,7 +458,7 @@ impl<'a> Painter<'a> {
         let a = self.at(a);
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
+            unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, b) }
         }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
@@ -462,12 +503,12 @@ impl<'a> Painter<'a> {
         let a = self.at(a).inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, b, width, None) }
         }
     }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
         if let Some(b) = self.brush(col) {
-            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(self.at_x(x), y), radiusX: radius, radiusY: radius }, &b) }
+            unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(self.at_x(x), y), radiusX: radius, radiusY: radius }, b) }
         }
     }
     fn path(&self, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry1> {
@@ -490,7 +531,7 @@ impl<'a> Painter<'a> {
         let x = self.at_x(x);
         if len >= 0.999 {
             if let Some(b) = self.brush(col) {
-                unsafe { self.dc.DrawEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, &b, width, None) }
+                unsafe { self.dc.DrawEllipse(&D2D1_ELLIPSE { point: v2(x, y), radiusX: radius, radiusY: radius }, b, width, None) }
             }
             return;
         }
@@ -510,7 +551,7 @@ impl<'a> Painter<'a> {
             s.EndFigure(D2D1_FIGURE_END_OPEN);
         });
         if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+            unsafe { self.dc.DrawGeometry(&g, b, width, &self.gfx.shared.round) }
         }
     }
     /// Closed outlines filled with a colour, counted from the corner of `a`. One inside of another is a hole.
@@ -525,7 +566,7 @@ impl<'a> Painter<'a> {
             }
         });
         if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.FillGeometry(&g, &b, None) }
+            unsafe { self.dc.FillGeometry(&g, b, None) }
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -565,7 +606,7 @@ impl<'a> Painter<'a> {
             s.EndFigure(D2D1_FIGURE_END_OPEN);
         });
         if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+            unsafe { self.dc.DrawGeometry(&g, b, width, &self.gfx.shared.round) }
         }
     }
     /// A continuous open polyline with round caps and joins.
@@ -582,7 +623,7 @@ impl<'a> Painter<'a> {
             s.EndFigure(D2D1_FIGURE_END_OPEN);
         });
         if let (Some(g), Some(b)) = (g, self.brush(col)) {
-            unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+            unsafe { self.dc.DrawGeometry(&g, b, width, &self.gfx.shared.round) }
         }
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
@@ -609,12 +650,16 @@ impl<'a> Painter<'a> {
             };
             let a = self.at(a);
             let Ok(f) = sh.format(t.size, t.weight, align, t.wrap, false, rtl) else { return };
-            let utf: Vec<u16> = shown.encode_utf16().collect();
-            let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
-            let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
+            let Ok(l) = with_utf16(&shown, |utf| {
+                let l = sh.dwrite.CreateTextLayout(utf, &f, a.w, a.h)?;
+                let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
+                Ok::<_, Error>(l)
+            }) else {
+                return;
+            };
             // The marks above and below Arabic letters may stick out of a line; its sides are kept by the ellipsis.
             let clip = if rtl && !t.wrap { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_CLIP };
-            self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
+            self.dc.DrawTextLayout(v2(a.x, a.y), &l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
         }
     }
     /// What somebody has typed or copied: whole, with the digits it has, and from the side where the layout begins. It is laid
@@ -626,7 +671,7 @@ impl<'a> Painter<'a> {
             let _ = l.SetMaxHeight(at.h);
             // As in `text`, what sticks out on the left is cut off, and nothing on the right.
             let clip = if rtl || l.SetMaxWidth(w + 1000.0).is_err() { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_CLIP };
-            self.dc.DrawTextLayout(v2(at.x, at.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
+            self.dc.DrawTextLayout(v2(at.x, at.y), &l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | clip);
         }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
@@ -658,7 +703,7 @@ impl<'a> Painter<'a> {
                     grow = grow.offset((o.left - o.right) / 2.0, (o.top - o.bottom) / 2.0);
                 }
             }
-            self.dc.DrawText(text, &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            self.dc.DrawText(text, &f, &r(grow), b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
     fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
@@ -717,7 +762,7 @@ impl<'a> Painter<'a> {
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
         let r = self.at(r);
         let base = Matrix3x2 { M31: self.base.M31 + r.x * self.scale, M32: self.base.M32 + r.y * self.scale, ..self.base };
-        let mut p = Painter::new(self.dc, self.gfx, base, self.scale, (r.w, r.h));
+        let mut p = Painter::with_brush(self.dc, self.gfx, base, self.scale, (r.w, r.h), self.solid.clone());
         // Things may stick out of `r`, so only the outer limits count.
         p.seen = self.seen.offset(-r.x, -r.y);
         p.mirrored = self.mirrored;
