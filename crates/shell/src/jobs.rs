@@ -40,6 +40,7 @@ pub static TOWNS: Turn = Turn(AtomicU64::new(0));
 pub static CALENDARS: Turn = Turn(AtomicU64::new(0));
 pub static GITHUB: Turn = Turn(AtomicU64::new(0));
 pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
+pub static GOODBYEDPI: Turn = Turn(AtomicU64::new(0));
 
 /// Everything that arrives from other threads. A number in front is the turn it belongs to.
 pub enum Msg {
@@ -132,6 +133,8 @@ pub enum Msg {
     Drives(Vec<os::drives::Drive>),
     /// Whether that one may be pulled out now.
     Ejected(os::drives::Drive, bool),
+    /// `(turn, running, finished_toggle)` for the Windows `GoodbyeDPI` service.
+    GoodbyeDpi(u64, bool, bool),
     /// What is in the recycle bin now.
     Recycled(String),
     ChosenTool(Tool, String),
@@ -141,6 +144,61 @@ pub enum Msg {
     Loaded(Option<Box<Config>>),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Non-critical user data loaded off the main thread after startup.
+    Startup(Box<StartupData>),
+}
+
+/// User data loaded in the background so the bar renders its first frame immediately.
+pub struct StartupData {
+    pub todos: Vec<smooth_core::store::Todo>,
+    pub own: Vec<smooth_core::store::OwnEvent>,
+    pub stash: smooth_core::stash::Stash,
+    pub screen: smooth_core::store::ScreenTime,
+    pub habits: smooth_core::habits::Habits,
+    pub start_recent: Vec<smooth_core::start_bento::RecentEntry>,
+    pub memory: smooth_core::release::Memory,
+    pub claude_ready: bool,
+    pub autostart: bool,
+    pub installed: bool,
+}
+
+/// Fixed 4-thread pool for short, frequent background jobs so we avoid spawning OS threads repeatedly.
+fn pool(f: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static POOL: std::sync::OnceLock<Sender<Job>> = std::sync::OnceLock::new();
+    let tx = POOL.get_or_init(|| {
+        let (tx, rx) = channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = rx.clone();
+            thread("jobs", move || loop {
+                let Ok(job) = rx.lock().unwrap().recv() else { return };
+                job();
+            });
+        }
+        tx
+    });
+    let _ = tx.send(Box::new(f));
+}
+
+pub fn load_startup(link: &Link, remember: usize) {
+    let link = link.clone();
+    pool(move || {
+        let dir = data_dir();
+        let todos = smooth_core::store::load(&dir.join("todos.json"));
+        let own = smooth_core::store::load(&dir.join("events.json"));
+        let mut stash: smooth_core::stash::Stash = smooth_core::store::load_with(&dir.join("stash.json"), os::vault::unseal);
+        stash.most = Some(remember);
+        stash.rebuild_index();
+        let screen = smooth_core::store::load(&dir.join("screen.json"));
+        let habits = smooth_core::store::load(&dir.join("habits.json"));
+        let start_recent = smooth_core::store::load(&dir.join("start_recent.json"));
+        let memory = smooth_core::store::load(&crate::update::memory_file());
+        let claude_ready = crate::install::claude_ready();
+        let autostart = crate::install::autostart();
+        let installed = crate::install::installed();
+        link.send(Msg::Startup(Box::new(StartupData { todos, own, stash, screen, habits, start_recent, memory, claude_ready, autostart, installed })));
+    });
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -283,11 +341,11 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
 
 pub fn reads(link: &Link) {
     let link = link.clone();
-    thread("reads", move || link.send(Msg::Reads(os::ocr::ready())));
+    pool(move || link.send(Msg::Reads(os::ocr::ready())));
 }
 pub fn words(link: &Link, path: String) {
     let link = link.clone();
-    thread("words", move || link.send(Msg::Words(os::ocr::read(&path).map(|l| read_text(&l)).map_err(|e| e.message()))));
+    pool(move || link.send(Msg::Words(os::ocr::read(&path).map(|l| read_text(&l)).map_err(|e| e.message()))));
 }
 
 /// Measures the computer when asked. `None`: nobody looks any more.
@@ -327,7 +385,7 @@ pub fn apps(link: &Link, folders: bool) {
         // Quick to read, so the bar does not wait for the list of apps to have its pins.
         link.send(Msg::Pins(os::apps::taskbar_pins()));
         let mut v = os::apps::installed();
-        os::apps::scan_start_menu(&mut v, folders);
+        let times = os::apps::scan_start_menu_with_times(&mut v, folders);
         let games = os::apps::steam();
         fn key(a: &os::apps::App) -> (&str, &str) {
             (&a.id, &a.name)
@@ -345,7 +403,7 @@ pub fn apps(link: &Link, folders: bool) {
             }
         }
         v.sort_by_cached_key(|a| smooth_core::search::plain(&a.name));
-        let newly = os::apps::newly_added(&v);
+        let newly = os::apps::newly_added_with_shortcuts(&v, &times);
         // A newer scan has started in the meantime.
         if APPS.load(SeqCst) == turn {
             link.send(Msg::Apps(v));
@@ -355,7 +413,17 @@ pub fn apps(link: &Link, folders: bool) {
 }
 pub fn drives(link: &Link) {
     let link = link.clone();
-    thread("drives", move || link.send(Msg::Drives(os::drives::list())));
+    pool(move || link.send(Msg::Drives(os::drives::list())));
+}
+pub fn goodbyedpi_status(link: &Link) {
+    let turn = GOODBYEDPI.next();
+    let link = link.clone();
+    pool(move || link.send(Msg::GoodbyeDpi(turn, os::goodbyedpi::is_running(), false)));
+}
+pub fn goodbyedpi_set(link: &Link, on: bool) {
+    let turn = GOODBYEDPI.next();
+    let link = link.clone();
+    thread("goodbyedpi", move || link.send(Msg::GoodbyeDpi(turn, os::goodbyedpi::set(on), true)));
 }
 pub fn eject(link: &Link, d: os::drives::Drive) {
     let link = link.clone();
@@ -394,7 +462,7 @@ pub fn uninstall(link: &Link, a: os::apps::App) {
 }
 pub fn describe(link: &Link, exe: String) {
     let link = link.clone();
-    thread("name", move || {
+    pool(move || {
         let name = os::wins::describe(&exe);
         link.send(Msg::Name(exe, name));
     });
@@ -402,27 +470,27 @@ pub fn describe(link: &Link, exe: String) {
 /// Ask Windows what is pinned in its Start menu.
 pub fn start_pins(link: &Link) {
     let link = link.clone();
-    thread("start-pins", move || link.send(Msg::StartPins(os::apps::start_pins())));
+    pool(move || link.send(Msg::StartPins(os::apps::start_pins())));
 }
 pub fn recent(link: &Link) {
     let link = link.clone();
-    thread("recent", move || link.send(Msg::Recent(os::apps::recent(6))));
+    pool(move || link.send(Msg::Recent(os::apps::recent(6))));
 }
 pub fn documents(link: &Link, id: String) {
     let (link, turn) = (link.clone(), DOCUMENTS.next());
-    thread("documents", move || link.send(Msg::Documents(turn, os::jumps::recent(&id))));
+    pool(move || link.send(Msg::Documents(turn, os::jumps::recent(&id))));
 }
 /// Without this one, and with the next in its place.
 pub fn forget_recent(link: &Link, path: String) {
     let link = link.clone();
-    thread("recent", move || {
+    pool(move || {
         os::apps::forget_recent(&path);
         link.send(Msg::Recent(os::apps::recent(6)))
     });
 }
 pub fn wallpapers(link: &Link) {
     let link = link.clone();
-    thread("wallpapers", move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
+    pool(move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
@@ -430,7 +498,7 @@ static QUERY: AtomicU64 = AtomicU64::new(0);
 pub fn files(link: &Link, query: String, everything: bool) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
-    thread("files", move || {
+    pool(move || {
         const MAX: usize = 8;
         // Something else may be typed in the meantime.
         let current = || QUERY.load(SeqCst) == turn;
@@ -461,17 +529,24 @@ pub fn weather(link: &Link, t: &Town, air: bool) {
     );
     let air = air.then(|| format!("https://air-quality-api.open-meteo.com/v1/air-quality?latitude={:.3}&longitude={:.3}&current=european_aqi,us_aqi", t.lat, t.lon));
     let (link, turn) = (link.clone(), WEATHER.next());
-    thread("weather", move || {
-        let mut w = os::web::get(&url).ok().and_then(|j| feeds::weather(&j));
-        if let (Some(w), Some(air)) = (&mut w, air) {
-            w.air = os::web::get(&air).ok().and_then(|j| feeds::air(&j));
+    pool(move || {
+        let (mut w, aqi) = match &air {
+            Some(air_url) => std::thread::scope(|s| {
+                let w_handle = s.spawn(|| os::web::get(&url).ok().and_then(|j| feeds::weather(&j)));
+                let a_handle = s.spawn(|| os::web::get(air_url).ok().and_then(|j| feeds::air(&j)));
+                (w_handle.join().ok().flatten(), a_handle.join().ok().flatten())
+            }),
+            None => (os::web::get(&url).ok().and_then(|j| feeds::weather(&j)), None),
+        };
+        if let Some(w) = &mut w {
+            w.air = aqi;
         }
         link.send(Msg::Weather(turn, w))
     });
 }
 pub fn songs(link: &Link, key: String, url: String) {
     let link = link.clone();
-    thread("lyrics", move || {
+    pool(move || {
         let found = match os::web::get(&url) {
             Ok(j) => Some(lyrics::songs(&j)),
             Err(e) if os::web::missing(&e) => Some(vec![]),
@@ -484,7 +559,7 @@ pub fn towns(link: &Link, name: &str) {
     // It knows `zh`, but not `zh-tw`.
     let lang = smooth_core::i18n::language_code().split('-').next().unwrap_or("en");
     let (link, turn, names) = (link.clone(), TOWNS.next(), feeds::town_names(name));
-    thread("towns", move || {
+    pool(move || {
         let ask = |name: &String| {
             let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=50&language={lang}&name={}", smooth_core::search::encode(name));
             Some(feeds::towns(&os::web::get(&url).ok()?, name)).filter(|t| !t.is_empty())
@@ -494,19 +569,18 @@ pub fn towns(link: &Link, name: &str) {
 }
 pub fn here(link: &Link) {
     let (link, turn) = (link.clone(), TOWNS.next());
-    thread("here", move || link.send(Msg::Here(turn, os::place::here().ok())));
+    pool(move || link.send(Msg::Here(turn, os::place::here().ok())));
 }
 /// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
 pub fn calendars(link: &Link, urls: Vec<String>) {
     // Many years of appointments can be longer than other documents.
     const LARGEST: usize = 32 << 20;
     let (link, turn) = (link.clone(), CALENDARS.next());
-    thread("calendars", move || {
+    pool(move || {
         let today = Date::of(os::util::local_now());
         let dir = data_dir().join("calendars");
         let _ = std::fs::create_dir_all(&dir);
-        let mut all = vec![];
-        for u in &urls {
+        let fetch_one = |u: &String| {
             let local = std::path::Path::new(u).is_file();
             let copy = dir.join(format!("{:016x}.ics", hash(u)));
             let text = if local {
@@ -520,8 +594,22 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
                     _ => std::fs::read_to_string(&copy).unwrap_or_default(),
                 }
             };
-            all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
-        }
+            ics::events(&text, today.add(-60), today.add(370), &to_local)
+        };
+        let mut all = if urls.len() > 1 {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = urls.iter().map(|u| s.spawn(move || fetch_one(u))).collect();
+                let mut combined = vec![];
+                for h in handles {
+                    if let Ok(events) = h.join() {
+                        combined.extend(events);
+                    }
+                }
+                combined
+            })
+        } else {
+            urls.iter().flat_map(fetch_one).collect()
+        };
         all.sort_by_key(|e| e.start);
         link.send(Msg::Events(turn, all));
     });
@@ -535,7 +623,7 @@ pub fn github(link: &Link, user: &str) {
     }
     let url = format!("https://github.com/users/{user}/contributions");
     let (link, turn) = (link.clone(), GITHUB.next());
-    thread("github", move || {
+    pool(move || {
         if let Ok(t) = os::web::get(&url) {
             link.send(Msg::Github(turn, feeds::contributions(&t)));
         }
@@ -571,7 +659,7 @@ pub struct Found {
 
 pub fn agents(link: &Link, by: Maker) {
     let link = link.clone();
-    thread("agents", move || {
+    pool(move || {
         let (all, files) = match by {
             Maker::T3 => (os::agents::root().and_then(|r| os::agents::read(&r)).map(|r| smooth_core::agents::agents(&r, by)), vec![]),
             Maker::OpenCode => (os::opencode::database().and_then(|f| os::opencode::read(&f)).map(|r| smooth_core::agents::agents(&r, by)), vec![]),
@@ -583,7 +671,7 @@ pub fn agents(link: &Link, by: Maker) {
 /// Tells the limits, and asks the programs themselves if what they left is old and somebody would see the answer.
 pub fn limits(link: &Link, cfg: &Ai, by: Audience) {
     let (link, cfg) = (link.clone(), cfg.clone());
-    thread("limits", move || {
+    pool(move || {
         let Some((all, found)) = read_limits(&cfg) else { return };
         let seen = |id: &str| all.iter().find(|p| p.id == id).map(|p| p.seen);
         let asks = [(Who::Claude, cfg.claude && cfg.ask_claude, seen("claude")), (Who::Codex, cfg.codex && cfg.ask_codex, seen("codex"))];
@@ -645,11 +733,20 @@ fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
     };
     all.extend(t3);
     all.extend(orca.into_iter().flatten());
-    for s in &cfg.sources {
-        let own = match s.starts_with("https://") {
-            true => usage::own(&fetched(s), s, os::util::now()),
-            false => os::util::read(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
-        };
+    let read_source = |s: &String| match s.starts_with("https://") {
+        true => usage::own(&fetched(s), s, os::util::now()),
+        false => os::util::read(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
+    };
+    let https_count = cfg.sources.iter().filter(|s| s.starts_with("https://")).count();
+    let own_results: Vec<Vec<Plan>> = if https_count > 1 {
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = cfg.sources.iter().map(|s| sc.spawn(move || read_source(s))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        })
+    } else {
+        cfg.sources.iter().map(read_source).collect()
+    };
+    for own in own_results {
         found.own.push(own.len());
         all.extend(own);
     }
@@ -716,8 +813,22 @@ fn orca(f: Dated) -> Vec<Plan> {
 }
 /// In the folder of the Claude app: there is one for each edition of it, including MSIX packages.
 fn claude_app_file() -> Option<Dated> {
+    static CACHED: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+    let mut cached = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = cached.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(600));
+    if fresh {
+        if let Some(p) = cached.as_ref().and_then(|(_, p)| p.as_ref()) {
+            if let Some(m) = p.metadata().ok().and_then(|m| m.modified().ok()) {
+                return Some((m, p.clone()));
+            }
+        } else {
+            return None;
+        }
+    }
     let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
-    claude_app_file_in(dir("LOCALAPPDATA").as_deref(), dir("APPDATA").as_deref())
+    let found = claude_app_file_in(dir("LOCALAPPDATA").as_deref(), dir("APPDATA").as_deref());
+    *cached = Some((Instant::now(), found.as_ref().map(|(_, p)| p.clone())));
+    found
 }
 fn claude_app_file_in(local: Option<&Path>, roaming: Option<&Path>) -> Option<Dated> {
     const NAME: &str = "plan-usage-history.json";
@@ -784,24 +895,33 @@ static LOOK: AtomicU64 = AtomicU64::new(0);
 /// The longer side of the small picture of a desktop.
 const SMALL: f32 = 480.0;
 /// `screens`: all with a bar, the main one first, as id, x, y, width, height. `blur`: whether the glass needs pictures too.
-pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: bool) {
+/// `want_hero`: decode/crop a high-res band for the Bento Start hero card.
+pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: bool, want_hero: bool) {
     let link = link.clone();
     let turn = LOOK.fetch_add(1, SeqCst) + 1;
-    thread("wallpaper", move || {
+    pool(move || {
         let (mut small, mut accent, mut blurred, mut hero) = (vec![], None, vec![], vec![]);
+        let max_decode = if want_hero { 1280 } else { (SMALL as u32) * 2 };
+        let mut decoded: std::collections::HashMap<String, Option<Pixels>> = std::collections::HashMap::new();
         for (id, x, y, w, h) in screens {
             let now = os::wallpaper::current(x + w / 2, y + h / 2);
+            let src = match &now {
+                os::wallpaper::Picture::File(path) => decoded.entry(path.clone()).or_insert_with(|| os::wallpaper::load_source(&now, max_decode)).as_ref(),
+                os::wallpaper::Picture::Colour(..) => None,
+            };
             let k = SMALL / w.max(h).max(1) as f32;
-            let p = os::wallpaper::pixels(&now, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+            let p = os::wallpaper::pixels_from(src, &now, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
             if small.is_empty() {
                 accent = smooth_core::color::accent(&p.rgba());
             }
             small.push((id, p));
-            if let Some(hb) = os::wallpaper::hero_band(&now) {
-                hero.push((id, hb));
+            if want_hero {
+                if let Some(hb) = os::wallpaper::hero_band_from(src) {
+                    hero.push((id, hb));
+                }
             }
             if blur {
-                let mut p = os::wallpaper::pixels(&now, (w / 8).max(1) as u32, (h / 8).max(1) as u32);
+                let mut p = os::wallpaper::pixels_from(src, &now, (w / 8).max(1) as u32, (h / 8).max(1) as u32);
                 p.blur(9);
                 blurred.push((id, p));
             }

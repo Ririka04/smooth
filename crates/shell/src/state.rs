@@ -355,6 +355,8 @@ pub enum Act {
     Night(bool),
     /// Windows and the apps, not our own theme.
     AllDark(bool),
+    /// Toggle the Windows `GoodbyeDPI` service.
+    GoodbyeDpi(bool),
     /// Connect a paired device, or let it go.
     Device(u128, bool),
     Connect(String, bool),
@@ -614,7 +616,6 @@ pub struct WirelessState {
     pub updated_at: Option<i64>,
     pub any_charging: bool,
     pub any_sleeping: bool,
-    pub pulse_step: u8,
     pub sleep_retries: u8,
 }
 
@@ -639,6 +640,8 @@ pub struct State {
     pub user_picture: Option<String>,
 
     pub apps: Vec<os::apps::App>,
+    app_index: HashMap<String, usize>,
+    pub apps_prepared: Vec<smooth_core::search::PreparedName>,
     pub wins: Vec<os::wins::Win>,
     /// Those of them on other virtual desktops, if Windows is set to show them in Alt+Tab only and not on the bar.
     pub away: Vec<isize>,
@@ -695,6 +698,8 @@ pub struct State {
     pub all_dark: bool,
     /// Whether night light is on, if we can tell.
     pub night: Option<bool>,
+    /// Whether the Windows `GoodbyeDPI` service is running.
+    pub goodbyedpi: bool,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
     /// The drives that can be pulled out, and the numbers of those that somebody wants to.
@@ -885,6 +890,8 @@ impl State {
             fonts: vec![],
             user_picture: None,
             apps: vec![],
+            app_index: Default::default(),
+            apps_prepared: vec![],
             wins: vec![],
             away: vec![],
             owner: Default::default(),
@@ -924,6 +931,7 @@ impl State {
             mode: None,
             all_dark: false,
             night: None,
+            goodbyedpi: false,
             plans: vec![],
             drives: vec![],
             ejecting: vec![],
@@ -1138,7 +1146,7 @@ impl State {
     }
     /// The Start Menu `.lnk` shortcut for `id`, if known.
     pub fn app_shortcut(&self, id: &str) -> Option<&str> {
-        self.apps.iter().find(|a| a.id == id && !a.shortcut.is_empty()).map(|a| a.shortcut.as_str())
+        self.app(id).filter(|a| !a.shortcut.is_empty()).map(|a| a.shortcut.as_str())
     }
     fn own_icon_key<'a>(&'a self, id: &'a str) -> &'a str {
         match self.app_shortcut(id) {
@@ -1217,8 +1225,31 @@ impl State {
         }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
     }
+    pub fn set_apps(&mut self, apps: Vec<os::apps::App>) {
+        self.app_index.clear();
+        self.app_index.reserve(apps.len());
+        self.apps_prepared.clear();
+        self.apps_prepared.reserve(apps.len());
+        for (i, a) in apps.iter().enumerate() {
+            self.app_index.insert(a.id.clone(), i);
+            self.apps_prepared.push(smooth_core::search::PreparedName::new(&a.name));
+        }
+        self.apps = apps;
+    }
+    pub fn remove_app(&mut self, id: &str) {
+        if let Some(pos) = self.app_index.remove(id).filter(|&i| self.apps.get(i).is_some_and(|a| a.id == id)).or_else(|| self.apps.iter().position(|a| a.id == id)) {
+            self.apps.remove(pos);
+            if pos < self.apps_prepared.len() {
+                self.apps_prepared.remove(pos);
+            }
+            self.app_index.clear();
+            for (i, a) in self.apps.iter().enumerate() {
+                self.app_index.insert(a.id.clone(), i);
+            }
+        }
+    }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
-        self.apps.iter().find(|a| a.id == id)
+        self.app_index.get(id).and_then(|&i| self.apps.get(i)).filter(|a| a.id == id).or_else(|| self.apps.iter().find(|a| a.id == id))
     }
     /// The profile of a browser that a button stands for, if it is one without a shortcut on the taskbar.
     pub fn profile(&self, id: &str) -> Option<&Profile> {

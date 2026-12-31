@@ -119,8 +119,6 @@ pub enum Tick {
     Devices,
     /// Poll 2.4 GHz HID / wired USB battery & charging status.
     Wireless,
-    /// Low-battery pulse animation when <=20% device is visible.
-    WirelessPulse,
     Weather,
     Calendars,
     Github,
@@ -281,6 +279,7 @@ pub struct App {
     pub switched: u32,
     /// Whether the audio thread keeps an eye on the microphones.
     microphones: bool,
+    pub(crate) goodbyedpi_busy: bool,
     /// What the network thread keeps an eye on.
     watched: net::Watch,
     timers: Vec<(Tick, Instant)>,
@@ -413,6 +412,8 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Whether deferred user data from `jobs::load_startup` has arrived.
+    startup_loaded: bool,
     quit: bool,
 }
 
@@ -438,30 +439,25 @@ fn shared(apps: &[os::apps::App]) -> Vec<&str> {
 }
 
 impl App {
-    pub fn new(run: Run) -> Result<App> {
+    pub fn new(run: Run, look: util::SystemLook) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
         let config_at = written(&file(CONFIG));
         let cfg = Config::load(&file(CONFIG));
-        let look = util::system_look();
         win::register()?;
         let host = win::host()?;
         let (link, rx) = Link::new(host);
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        if let Ok(hex) = std::fs::read_to_string(file("accent.txt")) {
+            if let Some(c) = Color::parse(hex.trim()) {
+                st.accent = c;
+            }
+        }
         st.user = util::user_name();
-        st.todos = store::load(&file(TODOS));
-        st.own = store::load(&file(OWN));
-        st.stash = store::load_with(&file(STASH), vault::unseal);
         st.stash.most = Some(st.cfg.feeds.remember);
-        st.screen = store::load(&file(SCREEN));
-        st.habits = store::load(&file(HABITS));
-        st.start_recent = store::load(&file(START_RECENT));
         st.contrast = util::contrast();
         st.battery = power::battery();
-        st.claude_ready = crate::install::claude_ready();
-        st.autostart = crate::install::autostart();
-        st.installed = crate::install::installed();
         media::quiet(&st.cfg.pill.quiet);
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
@@ -496,6 +492,7 @@ impl App {
             dirty: topic::ALL,
             switched: 0,
             microphones: false,
+            goodbyedpi_busy: false,
             watched: Default::default(),
             timers: vec![],
             next_track: None,
@@ -572,19 +569,16 @@ impl App {
             apps_again: vec![],
             config_at,
             devices: Devices { watched: false, fresh: false, next: Instant::now() },
-            memory: store::load(&crate::update::memory_file()),
+            memory: Memory::default(),
             pins_were: vec![],
+            startup_loaded: false,
             quit: false,
         };
-        a.tidy();
-        if a.st.stash.forget_codes() {
-            a.unsaved.stash = true;
-            a.after(Tick::Save, 1000);
-        }
-        crate::clips::sweep(&a.st.stash);
         a.look();
         a.windows();
         a.build()?;
+        // Non-critical user data loads in the background so the bar renders its first frame immediately.
+        jobs::load_startup(&a.link, a.st.cfg.feeds.remember);
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
@@ -1102,15 +1096,6 @@ impl App {
                     self.cancel(Tick::Wireless);
                 }
             }
-            Tick::WirelessPulse => {
-                if self.wireless_pulse_wanted() {
-                    self.st.wireless.pulse_step = self.st.wireless.pulse_step.wrapping_add(1);
-                    self.dirty |= topic::DEVICES;
-                    self.after(Tick::WirelessPulse, 100);
-                } else {
-                    self.cancel(Tick::WirelessPulse);
-                }
-            }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
                     jobs::weather(&self.link, t, self.st.cfg.weather.air);
@@ -1245,6 +1230,8 @@ impl App {
                 }
             }
             Ev::Settings(what) => {
+                wins::invalidate_desktops_cache();
+                util::invalidate_region_cache();
                 // SPI_SETDESKWALLPAPER
                 if what == 0x14 {
                     self.wallpaper();
@@ -1361,6 +1348,7 @@ impl App {
             Ev::Drop(h, load, at, files, pictures, text) => self.dropped(h, load, at, files, pictures, text),
             Ev::Drag(h, load, at) => self.dragged(h, load, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
+            Ev::UiaWake => crate::uia::publish(self),
             e => self.input(e),
         }
     }
@@ -1441,26 +1429,9 @@ impl App {
         } else {
             self.cancel(Tick::Wireless);
         }
-        self.look_at_wireless_pulse();
     }
     fn wireless_wanted(&self) -> bool {
         self.st.cfg.bar.zone(Island::Devices).is_some() || self.panel() == Some(&What::Widget(Island::Devices))
-    }
-    fn wireless_pulse_wanted(&self) -> bool {
-        use smooth_core::wireless::{tier, BatteryTier};
-        self.visible
-            && !self.game
-            && (self.shows(|i| i == Island::Devices) || self.panel() == Some(&What::Widget(Island::Devices)))
-            && self.st.wireless.devices.iter().any(|d| tier(d.power) == BatteryTier::Low)
-    }
-    fn look_at_wireless_pulse(&mut self) {
-        if self.wireless_pulse_wanted() {
-            if !self.waiting(Tick::WirelessPulse) {
-                self.after(Tick::WirelessPulse, 100);
-            }
-        } else {
-            self.cancel(Tick::WirelessPulse);
-        }
     }
     fn wireless_interval_ms(&self) -> u64 {
         if self.st.wireless.any_sleeping {
@@ -1615,6 +1586,7 @@ impl App {
     }
     /// Another window came to the front.
     fn activated(&mut self) {
+        win::set_front_locked(wins::front_is_locked());
         let front = wins::foreground();
         let h = wins::root_owner(front);
         if self.screens.iter().any(|s| s.input == h) || h == 0 {
@@ -1743,7 +1715,6 @@ impl App {
                         let bt_names: Vec<_> = self.st.net.devices.iter().map(|d| (d.name.clone(), d.kind)).collect();
                         let _ = tx.send(os::wireless::Cmd::Config { wired_rules: self.st.cfg.wireless.wired.clone(), bt_names });
                     }
-                    self.look_at_wireless_pulse();
                     self.dirty |= topic::NET | topic::DEVICES;
                 }
             }
@@ -1760,7 +1731,6 @@ impl App {
                 self.st.wireless.any_sleeping = snap.any_sleeping;
                 self.st.wireless.scanning = false;
                 self.st.refresh_wireless_devices();
-                self.look_at_wireless_pulse();
                 if self.wireless_wanted() {
                     self.after(Tick::Wireless, self.wireless_interval_ms());
                 }
@@ -1805,6 +1775,7 @@ impl App {
             Msg::NotSaved(p) => self.not_saved(&p),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
+                win::set_front_locked(wins::front_is_locked());
                 self.tray_foreground(false);
                 self.replace_start();
                 self.look_at_keyboard();
@@ -1904,7 +1875,7 @@ impl App {
                     st.icon_shades.borrow_mut().retain(|k, _| !other.contains(k));
                     self.dirty |= topic::ICONS;
                 }
-                st.apps = v;
+                st.set_apps(v);
                 self.mend_pins();
                 self.windows();
                 self.refresh_search();
@@ -1921,7 +1892,7 @@ impl App {
             }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&pair(tr("That did not work"), name), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
-                st.apps.retain(|a| a.id != id);
+                st.remove_app(&id);
                 st.icons.borrow_mut().remove(&id);
                 let bar = st.pins().contains(&id).then(|| st.pins().to_vec());
                 if st.cfg.bar.start_pins.as_ref().is_some_and(|v| v.contains(&id)) || bar.is_some() {
@@ -2050,6 +2021,9 @@ impl App {
                 let hero_changed = replace_pictures(&mut st.hero_wall, hero);
                 let accent = accent.unwrap_or(smooth_core::color::rgb(0x7aa2f7));
                 if accent != st.accent || glass {
+                    if accent != st.accent {
+                        let _ = self.writer.write(file("accent.txt"), accent.hex().into_bytes(), |b| b);
+                    }
                     st.accent = accent;
                     self.look();
                     self.restyle();
@@ -2088,6 +2062,14 @@ impl App {
                     self.dirty |= topic::POWER;
                 }
             }
+            Msg::GoodbyeDpi(turn, running, finished) => {
+                if finished {
+                    self.goodbyedpi_busy = false;
+                }
+                if jobs::GOODBYEDPI.counts(turn) && std::mem::replace(&mut self.st.goodbyedpi, running) != running {
+                    self.dirty |= topic::POWER;
+                }
+            }
             Msg::Ejected(d, done) => {
                 self.st.ejecting.retain(|n| *n != d.number);
                 self.dirty |= topic::POWER;
@@ -2100,6 +2082,50 @@ impl App {
                 self.after(Tick::Drives, 500);
             }
             Msg::Recycled(what) => self.say(tr("Moved to the Recycle Bin"), &what),
+            Msg::Startup(data) => {
+                let data = *data;
+                self.startup_loaded = true;
+                // Preserve any items written between frame 1 and background load completion.
+                let mut todos = data.todos;
+                todos.extend(std::mem::take(&mut self.st.todos));
+                self.st.todos = todos;
+                let mut own = data.own;
+                own.extend(std::mem::take(&mut self.st.own));
+                self.st.own = own;
+                let early_stash = std::mem::take(&mut self.st.stash.items);
+                self.st.stash = data.stash;
+                for item in early_stash.into_iter().rev() {
+                    self.st.stash.push(item.kind, item.at, item.picture);
+                }
+                self.st.stash.most = Some(self.st.cfg.feeds.remember);
+                self.st.stash.rebuild_index();
+                let early_screen = std::mem::take(&mut self.st.screen.days);
+                self.st.screen = data.screen;
+                for (day, apps) in early_screen {
+                    let entry = self.st.screen.days.entry(day).or_default();
+                    for (app, secs) in apps {
+                        *entry.entry(app).or_default() += secs;
+                    }
+                }
+                self.st.habits = data.habits;
+                let early_recent = std::mem::take(&mut self.st.start_recent);
+                self.st.start_recent = data.start_recent;
+                if !early_recent.is_empty() {
+                    self.st.start_recent.extend(early_recent);
+                }
+                self.st.claude_ready = data.claude_ready;
+                self.st.autostart = data.autostart;
+                self.st.installed = data.installed;
+                self.memory = data.memory;
+                self.tidy();
+                if self.st.stash.forget_codes() {
+                    self.unsaved.stash = true;
+                    self.after(Tick::Save, 1000);
+                }
+                crate::clips::sweep(&self.st.stash);
+                self.finish_arrived();
+                self.dirty |= topic::AGENDA | topic::LISTS | topic::SCREEN | topic::SEARCH | topic::UPDATE | topic::VIEW;
+            }
         }
     }
 
@@ -2167,10 +2193,11 @@ impl App {
     }
     pub fn wallpaper(&self) {
         let glass = self.wallpaper_glass();
+        let want_hero = self.st.cfg.search.start_style == smooth_core::config::StartStyle::Bento;
         // The accent colour needs the main screen only.
-        let n = if glass || self.st.cfg.bar.zone(Island::Wallpaper).is_some() { self.screens.len() } else { 1 };
+        let n = if glass || want_hero || self.st.cfg.bar.zone(Island::Wallpaper).is_some() { self.screens.len() } else { 1 };
         let v = self.screens.iter().take(n).map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect();
-        jobs::wallpaper(&self.link, v, glass);
+        jobs::wallpaper(&self.link, v, glass, want_hero);
     }
 
     /// The screens that get a bar. Notes on the way which ones there are to choose from.
@@ -2399,16 +2426,22 @@ impl App {
     }
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
+        static TRAY_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         self.take_keys();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
-            taskbar::hide();
+            TRAY_WANTED.store(true, std::sync::atomic::Ordering::SeqCst);
             self.after(Tick::Cover, 500);
-            // Better before there is a tray host of ours in between, but not at any price.
-            taskbar::finish(Duration::from_millis(300));
-            tray::start(self.link.post(Msg::Tray));
+            // Chain tray::start after taskbar::hide on the worker thread so the main thread never blocks for 300ms.
+            let post = self.link.post(Msg::Tray);
+            taskbar::hide_then(move || {
+                if TRAY_WANTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    tray::start(post);
+                }
+            });
         } else if on {
+            TRAY_WANTED.store(false, std::sync::atomic::Ordering::SeqCst);
             tray::stop();
             self.tray_hover.end();
             taskbar::give_back(Duration::ZERO);
@@ -2943,6 +2976,9 @@ impl App {
                     }
                     Quick::Main => {
                         self.look_for_drives();
+                        if !self.goodbyedpi_busy && self.st.cfg.quick.tiles.contains(&Tile::GoodbyeDpi) {
+                            jobs::goodbyedpi_status(&self.link);
+                        }
                         self.st.all_dark = util::all_dark();
                         // Until it is written down, our own change is the newer one.
                         if !self.waiting(Tick::Night) {
@@ -3475,7 +3511,8 @@ impl App {
     }
     // New versions.
 
-    /// The first moments of this copy. If it is an update, or one that had to be taken back, that is worth a word.
+    /// The first moments of this copy. Timer restoration runs immediately; update checks wait for `finish_arrived`
+    /// once `jobs::load_startup` finishes loading `memory`.
     fn arrived(&mut self) {
         let kept = file("timer.json");
         if kept.exists() {
@@ -3491,6 +3528,8 @@ impl App {
                 let _ = std::fs::remove_file(kept);
             }
         }
+    }
+    fn finish_arrived(&mut self) {
         let was = self.memory.clone();
         let own = Version::own();
         let news = self.memory.begin(own);
@@ -3758,7 +3797,9 @@ impl App {
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.growth != now.bar.growth || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
         }
-        if now.bar.zone(Island::Wallpaper).is_some() && was.bar.zone(Island::Wallpaper).is_none() {
+        if now.bar.zone(Island::Wallpaper).is_some() && was.bar.zone(Island::Wallpaper).is_none()
+            || (now.search.start_style == smooth_core::config::StartStyle::Bento && was.search.start_style != now.search.start_style && self.st.hero_wall.is_empty())
+        {
             self.wallpaper();
         }
         self.dirty = topic::ALL;
@@ -3795,29 +3836,40 @@ impl App {
     }
 
     pub fn save(&mut self) {
-        let u = std::mem::take(&mut self.unsaved);
+        let mut u = std::mem::take(&mut self.unsaved);
         let (st, to) = (&self.st, &self.writer);
         let mut ok = true;
         if u.config {
             ok &= st.cfg.text().and_then(|t| to.write(file(CONFIG), t.into_bytes(), |b| b)).is_ok();
         }
-        if u.todos {
-            ok &= to.save(file(TODOS), &st.todos).is_ok();
-        }
-        if u.own {
-            ok &= to.save(file(OWN), &st.own).is_ok();
-        }
-        if u.stash {
-            ok &= serde_json::to_vec(&st.stash).is_ok_and(|b| to.write(file(STASH), b, vault::seal).is_ok());
-        }
-        if u.screen {
-            ok &= to.save(file(SCREEN), &st.screen).is_ok();
-        }
-        if u.habits {
-            ok &= to.save(file(HABITS), &st.habits).is_ok();
-        }
-        if u.start_recent {
-            ok &= to.save(file(START_RECENT), &st.start_recent).is_ok();
+        // Do not overwrite user data files with empty defaults before background startup load finishes.
+        if self.startup_loaded {
+            if u.todos {
+                ok &= to.save(file(TODOS), &st.todos).is_ok();
+            }
+            if u.own {
+                ok &= to.save(file(OWN), &st.own).is_ok();
+            }
+            if u.stash {
+                ok &= serde_json::to_vec(&st.stash).is_ok_and(|b| to.write(file(STASH), b, vault::seal).is_ok());
+            }
+            if u.screen {
+                ok &= to.save(file(SCREEN), &st.screen).is_ok();
+            }
+            if u.habits {
+                ok &= to.save(file(HABITS), &st.habits).is_ok();
+            }
+            if u.start_recent {
+                ok &= to.save(file(START_RECENT), &st.start_recent).is_ok();
+            }
+        } else {
+            let pending = u.todos || u.own || u.stash || u.screen || u.habits || u.start_recent;
+            if pending {
+                u.config = false;
+                self.unsaved = u;
+                self.later(Tick::Save, 1000);
+                return;
+            }
         }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
@@ -3893,14 +3945,14 @@ fn taken(covered: &[isize], screen: isize) -> bool {
 }
 
 /// Start the interface and stay in it until the end.
-pub fn start(run: Run) -> Result<()> {
+pub fn start(run: Run, look: util::SystemLook) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
     // Animations need it for as long as the thread runs.
     let _queue =
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    App::new(run)?.main_loop();
+    App::new(run, look)?.main_loop();
     Ok(())
 }
 

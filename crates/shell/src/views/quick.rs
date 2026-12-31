@@ -159,6 +159,7 @@ pub fn tile(t: Tile) -> (char, &'static str) {
         Tile::Cast => (g::CAST, tr("Cast")),
         Tile::Project => (g::SCREEN, tr("Project")),
         Tile::Accessibility => (g::ACCESS, tr("Accessibility")),
+        Tile::GoodbyeDpi => (g::SHIELD, "Bypass Dpi"),
     }
 }
 /// Where a right click leads: to the page Windows has for it, or else to the list of tiles.
@@ -176,6 +177,7 @@ fn page(t: Tile) -> Act {
         Tile::BatterySaver => "ms-settings:batterysaver",
         Tile::Project => "ms-settings:display",
         Tile::Accessibility => "ms-settings:easeofaccess",
+        Tile::GoodbyeDpi => "services.msc",
         _ => return Act::Open(What::Settings(Page::Quick)),
     };
     Act::Url(page.into())
@@ -318,6 +320,33 @@ fn wide(ui: &mut Ui, r: Rect, t: Tile, glyph: char, title: &str, sub: &str, on: 
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
 }
 
+fn draw_bypass_dpi_icon(ui: &mut Ui, a: Rect, col: smooth_core::color::Color) {
+    let s = 21.0 / 24.0;
+    let w = 1.6 * s;
+    let pt = |x: f32, y: f32| (a.cx() + (x - 13.0) * s, a.cy() + (y - 13.0) * s);
+    let (x0, y0) = pt(7.5, 12.5);
+    ui.p.stroke(rect(x0 - w / 2.0, y0 - w / 2.0, 9.0 * s + w, 6.0 * s + w), 1.2 * s + w / 2.0, w, col);
+    ui.p.polyline(&[pt(7.5, 15.5), pt(16.5, 15.5)], w, col);
+    ui.p.polyline(&[pt(12.0, 12.5), pt(12.0, 15.5)], w, col);
+    ui.p.polyline(&[pt(9.8, 15.5), pt(9.8, 18.5)], w, col);
+    ui.p.polyline(&[pt(14.2, 15.5), pt(14.2, 18.5)], w, col);
+    let cubic = |p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), t: f32| {
+        let u = 1.0 - t;
+        let x = u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0;
+        let y = u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1;
+        pt(x, y)
+    };
+    let mut arc = Vec::with_capacity(33);
+    for i in 0..=16 {
+        arc.push(cubic((3.75, 16.5), (3.75, 10.5), (6.8, 7.5), (12.0, 7.5), i as f32 / 16.0));
+    }
+    for i in 1..=16 {
+        arc.push(cubic((12.0, 7.5), (17.2, 7.5), (20.25, 10.5), (20.25, 16.5), i as f32 / 16.0));
+    }
+    ui.p.polyline(&arc, w, col);
+    ui.p.polyline(&[pt(17.75, 14.0), pt(20.25, 16.5), pt(22.25, 13.75)], w, col);
+}
+
 fn small(ui: &mut Ui, r: Rect, t: Tile, glyph: char, label: &str, on: Option<bool>, act: Act) {
     let c = ui.c;
     let lit = on == Some(true);
@@ -326,7 +355,13 @@ fn small(ui: &mut Ui, r: Rect, t: Tile, glyph: char, label: &str, on: Option<boo
     } else {
         ui.plate(r, 15.0, c.card);
     }
-    ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
+    let icon_rect = rect(r.x, r.y + 9.0, r.w, 24.0);
+    let icon_col = if lit { c.on_accent } else { c.text };
+    if t == Tile::GoodbyeDpi {
+        draw_bypass_dpi_icon(ui, icon_rect, icon_col);
+    } else {
+        ui.p.icon(glyph, icon_rect, 17.0, icon_col);
+    }
     let name = rect(r.x + 2.0, r.bottom() - 25.0, r.w - 4.0, 16.0);
     // The same name as in the settings, or a shorter one where a language has no room for it.
     let short = if label == tr("Do not disturb") && ui.p.measure(label, 10.8, 400) > name.w { tr("Quiet") } else { label };
@@ -429,6 +464,7 @@ fn small_tile(ui: &mut Ui, r: Rect, t: Tile) {
         Tile::Cast => (None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
         Tile::Project => (None, Act::Url(smooth_platform::util::system("DisplaySwitch.exe"))),
         Tile::Accessibility => (None, page(t)),
+        Tile::GoodbyeDpi => (Some(st.goodbyedpi), Act::GoodbyeDpi(!st.goodbyedpi)),
         _ => return,
     };
     small(ui, r, t, glyph, name, on, act);

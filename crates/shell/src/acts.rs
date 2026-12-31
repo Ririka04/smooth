@@ -596,6 +596,15 @@ impl App {
                 util::thread("dark mode", move || util::set_all_dark(on));
                 self.dirty |= topic::POWER;
             }
+            Act::GoodbyeDpi(on) => {
+                if self.goodbyedpi_busy {
+                    return;
+                }
+                self.goodbyedpi_busy = true;
+                self.st.goodbyedpi = on;
+                self.dirty |= topic::POWER;
+                jobs::goodbyedpi_set(&self.link, on);
+            }
             Act::Bluetooth(on) => {
                 self.st.net.bluetooth = Some(on);
                 self.switch(net::Cmd::BluetoothPower(on));

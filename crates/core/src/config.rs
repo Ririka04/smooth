@@ -289,6 +289,7 @@ pub enum Tile {
     Cast,
     Project,
     Accessibility,
+    GoodbyeDpi,
 }
 
 impl Tile {
@@ -312,6 +313,7 @@ impl Tile {
         Tile::Cast,
         Tile::Project,
         Tile::Accessibility,
+        Tile::GoodbyeDpi,
     ];
     /// The wide ones come first, and also say how things stand.
     pub fn wide(self) -> bool {
