@@ -57,7 +57,7 @@ pub fn bounds(st: &State, ctx: Ctx, anchor: Rect) -> Rect {
 }
 
 fn searching(st: &State) -> bool {
-    !st.draft(Field::Search).trim().is_empty()
+    !st.query(Field::Search).trim().is_empty()
 }
 
 fn listed(st: &State) -> Vec<&smooth_platform::apps::App> {
@@ -554,7 +554,8 @@ fn draw_search_results(ui: &mut Ui, mut a: Rect) {
     a.cut_right(PAD);
 
     if st.results.is_empty() {
-        ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
+        let q = st.query(Field::Search);
+        ui.empty(a, g::SEARCH, tr("Nothing found"), &q);
         return;
     }
 
